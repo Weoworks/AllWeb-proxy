@@ -1,9 +1,11 @@
 # allwebproxy
 
-一个单文件、零依赖的反向代理：把任意网址塞进自己的界面里浏览，被代理的页面文本
-**在服务端用密钥加密后以 JSON 下发**，由前端在浏览器里解密渲染；图片、字体、脚本
-等二进制资源走独立的静态链接。后端是一个 Go 静态二进制，前端是纯原生 JS，两者
-一起用 go:embed 打进同一个可执行文件里。
+一个单文件、零依赖的反向代理：把任意网址塞进自己的界面里浏览。默认是**直连模式**
+——浏览器直接加载后端重写过的明文 HTML，页面拥有真实的 origin、Cookie 与
+localStorage，所以 Google 搜索、YouTube 这类重 JS 站点也能用；也可以切回
+**加密模式**：文本在服务端用密钥加密后以 JSON 下发，由前端在浏览器里解密渲染。
+后端是一个 Go 静态二进制，前端是纯原生 JS，两者一起用 go:embed 打进同一个可执行
+文件里，也可以拆开部署（`--serve=frontend` / `--serve=backend`）。
 
 - 目标环境：Linux（含 **Alpine / musl**，CGO 关闭，静态二进制），也可以直接跑在
   Windows / macOS 上调试。
@@ -17,6 +19,14 @@
   AES-256-GCM 加密后放进 JSON 信封，前端用同一把密钥解密后再渲染。
 - **静态直连**：图片、文件、字体等二进制资源不加密，直接由静态链接流式返回，
   可以正常使用浏览器缓存与 Range 请求。
+- **直连模式（默认）**：浏览器直接访问 `/p/{hash}/...`，后端返回重写后的明文
+  HTML，页面里的一切都在真实 origin 下运行（fetch/XHR/EventSource/WebSocket 由
+  注入的 boot 脚本映射回代理路径）。地址栏与历史记录仍由外壳维护。
+- **m3u8 / HLS 适配**：播放列表逐行重写，变体流、`#EXT-X-KEY` 密钥、
+  `#EXT-X-MAP` 初始化段、`.ts`/`.m4s` 分片全部指向代理地址，视频可直接在
+  被代理的页面里播放（播放器拿不到密钥，所以播放列表永远明文返回）。
+- **前后端可分离**：`--serve=frontend` 只跑 UI、`--serve=backend` 只跑代理与
+  API（无界面），跨域已内置 CORS；前端用 `?base=https://后端:端口` 指向后端。
 - **跳转可用**：3xx Location、Refresh 头、meta refresh、JS 跳转、跨站跳转都会
   被重写成代理 URL，浏览器始终只和代理说话。
 - **多后端管理**：前端可以添加/删除多个后端（各自的地址与密钥），随时切换。
@@ -171,6 +181,11 @@ WantedBy=multi-user.target
   |------------------------------------------------------------>| 静态直连，不加密
 ```
 
+直连模式（默认）下没有信封这一步：外壳先 `POST /api/session` 拿到 `/p/{hash}/...`，
+然后把这条地址直接交给 iframe；后端返回重写后的明文 HTML，导航由浏览器原生完成，
+页面里的 `fetch` / `XMLHttpRequest` / `EventSource` / `WebSocket` 由注入的 `/_awp/boot.js` 映射回
+代理路径，外壳只负责把地址栏与历史记录同步过来（跨域时靠 `postMessage` 上报）。
+
 关键点：
 
 1. **hash 是"这次访问"的标识**，不是网址的哈希：它由用户标识 + 网址 + 随机 nonce
@@ -275,6 +290,77 @@ CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `
 - `kind: "png"` 之类 + `target`：静态链接，前端给出提示页或直接让 iframe 加载。
 - `size: -1`：文档超过 `--max-document-bytes`，同样退化成静态链接。
 
+## 直连模式与加密模式
+
+同一个代理有两条文档通道，由 `--documents` 决定：
+
+| 模式 | 浏览器拿到什么 | 页面 origin | 适用 |
+| --- | --- | --- | --- |
+| `direct`（默认） | 后端重写过的明文 HTML，直接由浏览器加载 | 后端自己的 origin（真实、非 opaque） | Google、YouTube、需要 localStorage / Service Worker / 严格 CORS 的站点 |
+| `envelope` | AES-256-GCM 加密的 JSON，前端解密后塞进 `iframe srcdoc` | `about:srcdoc`（opaque） | 只想让中间链路看不到明文时 |
+| `both` | 由前端选择，默认走直连 | 同上 | 默认值 |
+
+直连模式为什么能救 Google / YouTube：加密模式把 HTML 塞进 `srcdoc`，页面看到的是
+opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Service Worker、
+跨域 `fetch`（`Origin: null`）全线失效。直连模式下这些限制都不存在，
+代价是**代理 URL 本身就是凭证**：浏览器无法给页面请求附加自定义头，所以只要有人拿到
+那条 URL（含 hash）就能用它浏览该会话。为此：
+
+- 文档响应带 `Referrer-Policy: same-origin`，hash 不会顺着 Referer 漏给第三方；
+- 会话仍然受 TTL、uid 与 host 白名单约束；
+- 直连页面与外壳同源时，被代理页面理论上能读到外壳的 localStorage（里面存着 API key）。
+  在意这一点就用 `--serve=frontend` 把外壳放到另一个域名/端口，或用 `--content-base` 把内容挪走。
+
+### 第三方资源也走代理（默认开）
+
+页面里的静态资源地址由后端重写，跨站的图片、CSS、脚本本来就已经走代理。真正的问题在
+**脚本运行时才算出来的地址**：YouTube 播放器用 JS 拼出 `rr5---sn-...googlevideo.com`
+的视频分片，这类 URL 后端看不见，只能由页面里的 `boot.js` 在 `fetch` / `XHR` /
+`EventSource` / `sendBeacon` / `WebSocket` 上改写。
+
+所以直连模式下默认把这些第三方请求也映射进代理路径空间（设置里「第三方资源也走代理」，
+对应 `localStorage.awp.proxyall`，默认 `1`）。效果：
+
+- 自己网络到不了目标站的用户，页面能开、视频也能播（实测：YouTube watch 页
+  `readyState=4`、854×480 正常播放，所有分片请求都是 `/p/{hash}/rr5---...googlevideo.com/videoplayback`）；
+- 代价是**所有带宽都走服务器**，视频站点尤其明显。只想代理 HTML 时把它关掉
+  （`awp.proxyall = "0"`），外站资源就会直连浏览器，省流量但网络受限时媒体加载不出来。
+
+## HLS / m3u8
+
+播放器不能解密，所以播放列表永远明文返回，并按行重写：
+
+- `#EXT-X-STREAM-INF` 之后的变体流地址 → 代理地址；
+- `#EXT-X-KEY:...URI="key.bin"` 与 `#EXT-X-MAP:URI="init.mp4"` 的 URI → 代理地址；
+- 分片行（`.ts` / `.m4s` / 相对路径 / 跨站绝对地址）→ 代理地址；
+- `skd://` 这类非 http(s) scheme 原样保留。
+
+分片本身走静态直连（支持 Range 与浏览器缓存），实测 `test-streams.mux.dev` 的
+多码率流可以直接在页面里播放。
+
+## 前后端分离部署
+
+一台机器只跑界面、另一台只跑代理（或者界面放在对象存储 / 别的域名下）：
+
+```bash
+# 后端：只跑代理与 API，根路径只回一行文字
+./allwebproxy --listen :18080 --serve backend --api-key "shared-key" --secret "at-least-16-bytes-secret"
+
+# 前端：只跑界面，用 ?base= 指向后端
+./allwebproxy --listen :8080 --serve frontend
+```
+
+然后打开 `http://前端:8080/?base=https://后端:18080`：外壳会把该后端写进后端列表，
+第一次打开会提示输入 API key（也可以用 `?base=` 之外的常规方式在后端管理里添加）。
+
+- `/api/*` 与 `/s/*` 都带 CORS 头，预检（`OPTIONS`）会回显
+  `Access-Control-Request-Headers`，所以 `X-Api-Key` 不会被浏览器拦下；
+- 后端模式下根路径返回 `text/plain` 的一行说明，不提供 UI；
+- 后端模式仍然提供 `/_awp/boot.js`（被代理的页面要靠它把 fetch/WebSocket 映射回代理路径）；
+- 分享链接 `/s/{token}` 在后端模式下直接 302 到 `/p/...`，不需要界面；
+- 跨域时外壳读不到 iframe 的 `location`，地址栏改由页面内的 boot 脚本用
+  `postMessage` 上报（状态栏会显示「直连 · 已加载（跨域后端）」）。
+
 ## 配置
 
 命令行 flag 与 `AWP_*` 环境变量一一对应：
@@ -293,6 +379,9 @@ CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `
 | `--max-document-bytes` | `AWP_MAX_DOCUMENT_MB` | `12MB` | 走加密通道的文档上限 |
 | `--max-asset-bytes` | `AWP_MAX_ASSET_MB` | `256MB` | 单个静态资源上限 |
 | `--raw-documents` | `AWP_RAW_DOCUMENTS` | `true` | 不带信封头请求 HTML 时是否返回明文（方便 curl 调试，生产可关） |
+| `--documents` | `AWP_DOCUMENTS` | `both` | 文档模式：`direct` 只直连、`envelope` 只加密、`both` 都允许 |
+| `--serve` | `AWP_SERVE` | `all` | 只跑前端 `frontend` / 只跑后端 `backend`（无界面）/ 全跑 `all` |
+| `--content-base` | `AWP_CONTENT_BASE` | 空 | 直连页面里对外暴露的内容地址（把代理内容放到另一个域名时用） |
 | `--cors-origin` | `AWP_CORS_ORIGIN` | `*` | /api 与 /p 的 CORS 头 |
 | `--state-dir` | `AWP_STATE_DIR` | `state` | 自动生成的 secret / api key 存放目录 |
 | `--persist-file` | `AWP_PERSIST_FILE` | `<state-dir>/sessions.json` | 会话快照文件；`off` 关闭持久化 |
@@ -313,7 +402,7 @@ CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查（无需密钥） |
 | GET | `/tls.crt` | 下载当前使用的证书（仅在开启 TLS 时存在） |
-| GET | `/api/info` | 版本、限制、会话数（无需密钥） |
+| GET | `/api/info` | 版本、限制、会话数、`documents` / `serve` / `contentBase` |
 | POST | `/api/session` | `{uid,url,nonce?}` → 创建一次访问，返回 hash / proxyBase / entry |
 | GET | `/api/session/{hash}` | 会话详情 |
 | DELETE | `/api/session/{hash}` | 结束会话 |
@@ -365,14 +454,27 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
 
 - **密钥是唯一门槛**：拿到 API key 的人可以代理任意公网地址。请只分享给可信用户，
   必要时用逗号分隔配置多把并轮换。
-- **iframe 沙箱**：默认 `sandbox="allow-scripts allow-forms …"`（不含
+- **iframe 沙箱（仅加密模式）**：默认 `sandbox="allow-scripts allow-forms …"`（不含
   `allow-same-origin`），被代理页面处于不透明源，读不到父页面的 localStorage
   和密钥。设置里的"同源模式"会加 `allow-same-origin`，兼容性更好但风险明显更高。
+- **直连模式是明文的**：直连模式下 HTML 不再加密，代理链路上的任何一跳（含代理自己）
+  都能看到内容；需要链路保密就把后端设成 `--documents=envelope`。另外直连页面
+  与外壳同源时能读到外壳的 localStorage（里面有 API key），在意就用 `--serve=frontend`
+  把外壳放到别的源，或用 `--content-base` 把内容放到别的域名。
+- **代理 URL 即凭证（直连）**：浏览器没法给页面请求加自定义头，所以直连模式的 `/p/`
+  不再要求 API key，谁拿到 URL 谁就能用这个会话；文档响应带 `Referrer-Policy: same-origin`
+  避免 hash 顺着 Referer 漏给第三方。
 - **不注入上游 Cookie**：上游 Cookie 存在服务端 jar 里，按 host 隔离；不同用户的
   会话互不可见，但同一会话内共享（等同于一个浏览器）。
 - **HTML 解析是轻量的**：重写基于流式的标签扫描，不做完整 DOM 解析；极端畸形 HTML
   或重度依赖 JS 构建 DOM 的站点可能仍有漏网的绝对 URL。SPA 的 XHR/fetch 依靠注入
   的 `<base href>` 解析到代理地址。
+- **个别站点会把自己的 URL 写出代理路径**：例如 YouTube 播放页会把地址改写成
+  `/watch?v=…`（不带 `/p/{hash}/`），于是 iframe 内部的 document URL 落到外壳的
+  根路径上。内容与播放不受影响，外壳地址栏也不会被这条死链接覆盖；只是**刷新**要用
+  外壳自己的刷新按钮（它按会话里的代理地址重新加载），不要直接按 F5。
+- **第三方资源代理很吃带宽**：默认开启，视频站点会把分片流量全部压到服务器上
+  （128M 小机器内存没问题，流量要自己盯）；只想要 HTML 就走代理时关掉这个开关。
 - **WebSocket 是裸隧道**：握手与之后的字节双向透传，代理不解析帧、不做压缩协商。
   Origin 会被改写成上游地址，Cookie 从服务端 jar 取。页面里的 `new WebSocket()`
   依赖注入的 boot 脚本改写，所以在 boot 执行**之前**就建立的连接会直连失败。
@@ -387,11 +489,11 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
 ```
 cmd/allwebproxy/      main：装配、信号、请求日志
 internal/config/      flag / env 解析与密钥生成
-internal/secure/      HMAC、HKDF、AES-GCM 信封封装（含跨语言测试）
+internal/secure/      HMAC、HKDF、AES-GCM 信封封装（含跨语言测试）+ 自签证书（tlscert.go）
 internal/session/     会话表 + 服务端 Cookie jar + 磁盘快照（persist.go）
 internal/netguard/    SSRF 防护与安全拨号
 internal/share/       分享链接的签名令牌与撤销名单
-internal/proxy/       代理核心：抓取、重写、信封、静态直连、WebSocket 隧道（ws.go）
+internal/proxy/       代理核心：抓取、重写、信封、静态直连、HLS（hls.go）、WebSocket 隧道（ws.go）
 internal/api/         控制面 API
 web/                  前端（index.html / app.js / crypto.js / boot.js / style.css）
 test/e2e.js           真实二进制 + 真实前端 crypto 的端到端测试
@@ -406,11 +508,12 @@ go test ./...          # 单元测试 + 跨语言加密一致性（需要 node�
 node test/e2e.js ./tmp/allwebproxy   # 端到端：起假上游 + 起真进程，跑完整流程
 ```
 
-`test/e2e.js`（47 项）覆盖：建会话鉴权、hash 每次不同、信封解密、链接/图片/CSS
+`test/e2e.js`（68 项）覆盖：建会话鉴权、hash 每次不同、信封解密、链接/图片/CSS
 重写、静态资源直连、3xx 跟随、跨站跳转、表单提交、服务端 Cookie 回放、meta
 refresh、无 head 标签注入、错密钥/错 uid 拒绝、file:// 拒绝、API key 不泄漏到上游、
 WebSocket 升级与双向字节回显、403 透传、重启后会话与 Cookie 仍在、分享链接的
-生成/解密/跨站拒绝/撤销。
+生成/解密/跨站拒绝/撤销、直连模式返回明文且不带 base、HLS 播放列表与分片的逐行
+重写、只跑后端时根路径没有界面且分享链接 302 到代理页。
 
 ## 前端功能
 
@@ -426,6 +529,12 @@ WebSocket 升级与双向字节回显、403 透传、重启后会话与 Cookie �
 - **分享**（顶栏「分享」）：选有效期（1 小时到 30 天）生成 `/s/{token}` 链接，可一键
   复制、打开、撤销。分享模式下的界面会隐藏后端管理、控制台与分享按钮，地址栏只接受
   该站点及其子域的地址。
+- **直连 / 加密切换**（设置里）：默认直连（浏览器自己加载代理页），需要时切回加密
+  信封模式；后端用 `--documents` 强制某一种时以前端读到的 `/api/info` 为准。
+- **第三方资源也走代理**（设置里，默认开）：让 CDN、图片、视频分片这些脚本运行时才
+  拼出来的地址也经过后端；关掉可省流量，但网络受限时媒体会加载不出来。
+- **跨域外壳**：用 `?base=` 打开时，外壳会自动把该后端加入列表并提示输入密钥，
+  之后所有请求（含预检）都走 CORS。
 
 ## 路线图
 

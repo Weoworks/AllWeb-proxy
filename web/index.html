@@ -303,6 +303,14 @@
     </label>
     <p class="modal-note">同一个 uid + 同一个网址，每次访问都会得到不同的 hash；换一个 uid 就是另一个身份。</p>
     <label class="field check">
+      <input id="directToggle" type="checkbox">
+      <span>直连模式（浏览器直接加载代理页面，不加密；Google、YouTube 这类站点只有这样才能正常用）</span>
+    </label>
+    <label class="field check">
+      <input id="proxyAllToggle" type="checkbox">
+      <span>第三方资源也走代理（默认开；CDN、图片、视频分片都经过后端，自己网络到不了的站点才真正可用。关掉可省流量，但页面里的外站资源会直连浏览器）</span>
+    </label>
+    <label class="field check">
       <input id="trustedToggle" type="checkbox">
       <span>同源模式（允许 iframe 访问本站存储，兼容性更好，但风险更高）</span>
     </label>

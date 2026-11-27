@@ -98,7 +98,7 @@ func TestInjectDoc(t *testing.T) {
 	p := &Proxy{cfg: &config.Config{PublicBase: "https://proxy.test"}}
 	r := httptest.NewRequest("GET", "https://proxy.test/p/abc/example.com/", nil)
 
-	got := string(p.injectDoc(r, []byte("<html><head><title>t</title></head><body>x</body></html>"), "https://proxy.test/p/abc/example.com/dir/page.html"))
+	got := string(p.injectDoc(r, []byte("<html><head><title>t</title></head><body>x</body></html>"), "https://proxy.test/p/abc/example.com/dir/page.html", false))
 	if !strings.HasPrefix(got, "<html><head><base href=") {
 		t.Fatalf("injection not right after head tag: %s", got)
 	}
@@ -111,12 +111,12 @@ func TestInjectDoc(t *testing.T) {
 		}
 	}
 
-	got = string(p.injectDoc(r, []byte("<html lang=en><body>x</body></html>"), "https://proxy.test/p/abc/e.com/"))
+	got = string(p.injectDoc(r, []byte("<html lang=en><body>x</body></html>"), "https://proxy.test/p/abc/e.com/", false))
 	if !strings.HasPrefix(got, "<html lang=en><base") {
 		t.Fatalf("expected injection after html tag: %s", got)
 	}
 
-	got = string(p.injectDoc(r, []byte("just text"), "https://proxy.test/p/abc/e.com/"))
+	got = string(p.injectDoc(r, []byte("just text"), "https://proxy.test/p/abc/e.com/", false))
 	if !strings.HasPrefix(got, "<base") {
 		t.Fatalf("expected prefix injection: %s", got)
 	}

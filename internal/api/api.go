@@ -41,18 +41,52 @@ func New(cfg *config.Config, store *session.Store, p *proxy.Proxy, log *logx.Log
 }
 
 // Register mounts all control-plane routes on mux.
+//
+// The routes live on a private mux so that the whole /api subtree can be wrapped
+// with CORS: with --serve=frontend the UI is served from a different origin than
+// the backend it talks to, and every call carries an X-Api-Key header, so the
+// browser sends a preflight first.
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("GET /api/info", s.authed(s.handleInfo))
-	mux.HandleFunc("POST /api/session", s.authed(s.handleCreateSession))
-	mux.HandleFunc("GET /api/session/{hash}", s.authed(s.handleGetSession))
-	mux.HandleFunc("DELETE /api/session/{hash}", s.authed(s.handleDeleteSession))
-	mux.HandleFunc("GET /api/sessions", s.authed(s.handleListSessions))
-	mux.HandleFunc("POST /api/verify", s.authed(s.handleVerify))
-	mux.HandleFunc("POST /api/share", s.authed(s.handleCreateShare))
-	mux.HandleFunc("GET /api/share/{token}", s.handleGetShare)
-	mux.HandleFunc("DELETE /api/share/{token}", s.authed(s.handleDeleteShare))
-	mux.HandleFunc("GET /s/{token}", s.handleSharePage)
+	inner := http.NewServeMux()
+	inner.HandleFunc("GET /api/health", s.handleHealth)
+	inner.HandleFunc("GET /api/info", s.authed(s.handleInfo))
+	inner.HandleFunc("POST /api/session", s.authed(s.handleCreateSession))
+	inner.HandleFunc("GET /api/session/{hash}", s.authed(s.handleGetSession))
+	inner.HandleFunc("DELETE /api/session/{hash}", s.authed(s.handleDeleteSession))
+	inner.HandleFunc("GET /api/sessions", s.authed(s.handleListSessions))
+	inner.HandleFunc("POST /api/verify", s.authed(s.handleVerify))
+	inner.HandleFunc("POST /api/share", s.authed(s.handleCreateShare))
+	inner.HandleFunc("GET /api/share/{token}", s.handleGetShare)
+	inner.HandleFunc("DELETE /api/share/{token}", s.authed(s.handleDeleteShare))
+	inner.HandleFunc("GET /s/{token}", s.handleSharePage)
+
+	mux.Handle("/api/", corsWrap(s.cfg.CORSOrigin, inner))
+	mux.Handle("/s/", inner)
+}
+
+// corsWrap answers CORS preflights and stamps the allow-origin header on every
+// control-plane response.
+func corsWrap(origin string, next http.Handler) http.Handler {
+	if strings.TrimSpace(origin) == "" {
+		origin = "*"
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Set("Access-Control-Expose-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+			if want := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers")); want != "" {
+				h.Set("Access-Control-Allow-Headers", want)
+			} else {
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Awp-Key, X-Awp-Share, X-Awp-UID")
+			}
+			h.Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ---- auth -----------------------------------------------------------------
@@ -143,6 +177,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request, key string) 
 		"version":         config.Version,
 		"base":            s.proxy.BaseURL(r),
 		"envelopeVersion": secure.EnvelopeVersion,
+		"documents":       s.cfg.Documents,
+		"serve":           s.cfg.Serve,
+		"contentBase":     s.cfg.ContentBase,
 		"rawDocuments":    s.cfg.RawDocuments,
 		"allowPrivate":    s.cfg.AllowPrivate,
 		"strictHosts":     s.cfg.StrictHosts,
@@ -470,6 +507,12 @@ func (s *Server) handleSharePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := s.ensureShareSession(g)
+	if !s.cfg.ServeUI() {
+		// A backend-only deployment has no app shell: send the visitor
+		// straight to the proxied entry document instead.
+		http.Redirect(w, r, s.proxy.ProxyBase(r, sess.Hash, g.Host), http.StatusFound)
+		return
+	}
 	payload, err := json.Marshal(s.shareInfo(r, g, sess, token))
 	if err != nil {
 		http.Error(w, "cannot build share payload", http.StatusInternalServerError)

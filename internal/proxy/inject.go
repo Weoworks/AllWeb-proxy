@@ -21,8 +21,8 @@ const bootPath = web.BootPath
 //     page instead of letting the sandboxed iframe navigate itself.
 //
 // The snippet is pure ASCII so it stays valid for documents in any charset.
-func (p *Proxy) injectDoc(r *http.Request, body []byte, selfURL string) []byte {
-	snippet := p.injectionSnippet(r, selfURL)
+func (p *Proxy) injectDoc(r *http.Request, body []byte, selfURL string, direct bool) []byte {
+	snippet := p.injectionSnippet(r, selfURL, direct)
 	lower := bytes.ToLower(body)
 	pos := -1
 	if i := indexOpenTag(lower, "<head"); i >= 0 {
@@ -46,15 +46,25 @@ func (p *Proxy) injectDoc(r *http.Request, body []byte, selfURL string) []byte {
 	return out
 }
 
-func (p *Proxy) injectionSnippet(r *http.Request, selfURL string) string {
+func (p *Proxy) injectionSnippet(r *http.Request, selfURL string, direct bool) string {
 	boot := strings.TrimSuffix(p.BaseURL(r), "/") + bootPath
 	var b strings.Builder
-	b.WriteString("<base href=\"")
-	b.WriteString(escapeAttrValue(selfURL))
-	b.WriteString("\"><script src=\"")
+	// A document served straight from its own proxy URL already has the right
+	// base URL, and a <base> element would only confuse document.baseURI.
+	if !direct {
+		b.WriteString("<base href=\"")
+		b.WriteString(escapeAttrValue(selfURL))
+		b.WriteString("\">")
+	}
+	b.WriteString("<script src=\"")
 	b.WriteString(escapeAttrValue(boot))
 	b.WriteString("\" data-awp-href=\"")
 	b.WriteString(escapeAttrValue(selfURL))
+	if direct {
+		// In direct mode the browser navigates by itself, so the bootstrap only
+		// installs the network hooks instead of intercepting clicks and forms.
+		b.WriteString("\" data-awp-direct=\"1")
+	}
 	// The script is deliberately synchronous: it installs the WebSocket and
 	// history hooks, and page scripts that run at parse time must already see
 	// them. It is one small same-origin request, served from the binary.

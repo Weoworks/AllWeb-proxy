@@ -27,6 +27,7 @@ function check(name, cond, extra) {
 }
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+const TS = Buffer.from([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03, 0x47, 0x40, 0x11, 0x10]);
 
 function html(body) {
   return { type: 'text/html; charset=utf-8', body: '<!doctype html><html><head><title>t</title></head><body>' + body + '</body></html>' };
@@ -195,7 +196,25 @@ async function main() {
       req.on('end', function () { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('posted:' + body); });
     },
     '/meta': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<html><head><meta http-equiv="refresh" content="0;url=/next"></head><body>m</body></html>'); },
-    '/headless': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<p>no head here</p>'); }
+    '/headless': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<p>no head here</p>'); },
+    '/hls/master.m3u8': function (req, res) {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\r\n'
+        + '#EXT-X-VERSION:6\r\n'
+        + '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\r\n'
+        + '#EXT-X-STREAM-INF:BANDWIDTH=800000\r\n'
+        + '720p/index.m3u8\r\n'
+        + '#EXT-X-STREAM-INF:BANDWIDTH=400000\r\n'
+        + 'https://cdn2.example.com/low.m3u8\r\n'
+        + '#EXT-X-ENDLIST\r\n');
+    },
+    '/hls/key.bin': function (req, res) { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(Buffer.from([1, 2, 3, 4])); },
+    '/hls/720p/index.m3u8': function (req, res) {
+      res.writeHead(200, { 'Content-Type': 'application/x-mpegURL' });
+      res.end('#EXTM3U\r\n#EXT-X-TARGETDURATION:6\r\n#EXTINF:6.0,\r\nseg-1.ts\r\n#EXTINF:6.0,\r\n../seg-2.ts\r\n#EXT-X-ENDLIST\r\n');
+    },
+    '/hls/720p/seg-1.ts': function (req, res) { res.writeHead(200, { 'Content-Type': 'video/mp2t' }); res.end(TS); },
+    '/hls/seg-2.ts': function (req, res) { res.writeHead(200, { 'Content-Type': 'video/mp2t' }); res.end(TS); }
   };
   const routesB = { '/other': htmlRoute('<h1>other host page</h1>') };
 
@@ -278,6 +297,36 @@ async function main() {
     check('image src rewritten', text.indexOf('/p/' + hash + '/' + hostA + '/img.png') >= 0);
     check('stylesheet rewritten', text.indexOf('/p/' + hash + '/' + hostA + '/s.css') >= 0);
     check('cross host link rewritten', text.indexOf('/p/' + hash + '/' + hostB + '/other') >= 0, text.slice(0, 500));
+
+    console.log('== direct documents ==');
+    const directRes = await fetch(proxyBase + hostA + '/');
+    const directText = await directRes.text();
+    check('direct document is plain html', directRes.status === 200 && String(directRes.headers.get('content-type')).indexOf('text/html') === 0, 'status ' + directRes.status + ' ct ' + directRes.headers.get('content-type'));
+    check('direct document is not encrypted', directText.indexOf('home') >= 0 && directText.indexOf('"ct"') < 0, directText.slice(0, 120));
+    check('direct document flags the bootstrap', directText.indexOf('data-awp-direct="1"') >= 0, directText.slice(0, 300));
+    check('direct document omits base href', directText.indexOf('<base href=') < 0, directText.slice(0, 300));
+    check('direct document rewrites links', directText.indexOf('/p/' + hash + '/' + hostA + '/next') >= 0, directText.slice(0, 400));
+    check('direct document sets referrer policy', directRes.headers.get('referrer-policy') === 'same-origin', String(directRes.headers.get('referrer-policy')));
+    const bootRes = await fetch(base + '/_awp/boot.js');
+    const bootSrc = await bootRes.text();
+    check('bootstrap script is served', bootRes.status === 200 && bootSrc.indexOf('mapURL') >= 0, 'status ' + bootRes.status);
+
+    console.log('== hls ==');
+    const masterRes = await fetch(proxyBase + hostA + '/hls/master.m3u8');
+    const masterText = await masterRes.text();
+    check('playlist served as plain text', masterRes.status === 200 && String(masterRes.headers.get('content-type')).indexOf('mpegurl') >= 0, 'status ' + masterRes.status + ' ct ' + masterRes.headers.get('content-type'));
+    check('playlist variant urls are rewritten', masterText.indexOf('/p/' + hash + '/' + hostA + '/hls/720p/index.m3u8') >= 0, masterText.slice(0, 300));
+    check('playlist key uri is rewritten', masterText.indexOf('URI="' + base + '/p/' + hash + '/' + hostA + '/hls/key.bin"') >= 0, masterText.slice(0, 300));
+    check('playlist external url is proxied', masterText.indexOf('/p/' + hash + '/cdn2.example.com/low.m3u8') >= 0, masterText.slice(0, 400));
+    const mediaText = await (await fetch(proxyBase + hostA + '/hls/720p/index.m3u8')).text();
+    check('media playlist segments are rewritten', mediaText.indexOf('/p/' + hash + '/' + hostA + '/hls/720p/seg-1.ts') >= 0, mediaText.slice(0, 300));
+    check('media playlist relative parent is rewritten', mediaText.indexOf('/p/' + hash + '/' + hostA + '/hls/seg-2.ts') >= 0, mediaText.slice(0, 300));
+    const tsRes = await fetch(proxyBase + hostA + '/hls/720p/seg-1.ts');
+    const tsBuf = Buffer.from(await tsRes.arrayBuffer());
+    check('ts segment passes through unchanged', tsRes.status === 200 && tsBuf.equals(TS), 'status ' + tsRes.status + ' bytes ' + tsBuf.length);
+    const plEnvRes = await fetch(proxyBase + hostA + '/hls/master.m3u8', { headers: envelopeHeaders(UID, KEY) });
+    const plEnvText = await plEnvRes.text();
+    check('playlist stays plain even in envelope mode', plEnvRes.status === 200 && plEnvText.indexOf('#EXTM3U') === 0, plEnvText.slice(0, 80));
 
     console.log('== assets ==');
     const imgRes = await fetch(proxyBase + hostA + '/img.png');
@@ -380,6 +429,43 @@ async function main() {
     check('share link revoked', revokeRes.status === 200, 'status ' + revokeRes.status);
     const afterRevoke = await fetch(share.link);
     check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
+
+    console.log('== backend only ==');
+    const bport = await freePort();
+    const bbase = 'http://127.0.0.1:' + bport;
+    const bfd = fs.openSync(path.join(__dirname, '..', 'tmp', 'logs', 'e2e-backend.log'), 'w');
+    const bchild = spawn(BIN, ['--listen', '127.0.0.1:' + bport, '--api-key', KEY, '--secret', SECRET,
+      '--allow-private', '--serve', 'backend', '--state-dir', path.join(__dirname, '..', 'tmp', 'e2e-backend-state'),
+      '--log-level', 'warn'], { stdio: ['ignore', bfd, bfd] });
+    try {
+      const bok = await waitHealth(bbase);
+      check('backend-only server starts', bok, 'no health');
+      const rootRes = await fetch(bbase + '/');
+      const rootText = await rootRes.text();
+      check('backend-only root has no ui',
+        rootRes.status === 200 && String(rootRes.headers.get('content-type')).indexOf('text/plain') === 0 && rootText.indexOf('<html') < 0,
+        rootRes.status + ' ' + rootText.slice(0, 80));
+      const bcreated = await createSession(bbase, KEY, UID, 'http://' + hostA + '/');
+      check('backend-only creates sessions', bcreated.status === 200 && !!bcreated.body.hash, 'status ' + bcreated.status);
+      const bdocRes = await fetch(bcreated.body.proxyBase + hostA + '/');
+      const bdocText = await bdocRes.text();
+      check('backend-only serves the proxied page', bdocRes.status === 200 && bdocText.indexOf('home') >= 0, 'status ' + bdocRes.status);
+      const bshareRes = await fetch(bbase + '/api/share', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+        body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 600 })
+      });
+      const bshare = await bshareRes.json();
+      const bsharePage = await fetch(bbase + '/s/' + bshare.token, { redirect: 'manual' });
+      check('backend-only share link redirects to the page',
+        bsharePage.status === 302 && String(bsharePage.headers.get('location')).indexOf('/p/') > 0,
+        bsharePage.status + ' ' + bsharePage.headers.get('location'));
+      const bapi = await fetch(bbase + '/api/info', { headers: { 'X-Api-Key': KEY } });
+      const bapiBody = await bapi.json();
+      check('info reports the serve mode', bapiBody.serve === 'backend' && bapiBody.documents === 'both', JSON.stringify(bapiBody).slice(0, 200));
+    } finally {
+      try { bchild.kill(); } catch (e) {}
+      try { fs.closeSync(bfd); } catch (e) {}
+    }
 
     console.log('== persistence ==');
     // Give the 1s flusher a moment, then restart the binary on the same port.

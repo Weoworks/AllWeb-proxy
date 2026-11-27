@@ -39,9 +39,40 @@ type Config struct {
 	TLSAuto          bool
 	TLSCert          string
 	TLSKey           string
+	Documents        string
+	Serve            string
+	ContentBase      string
 
 	GeneratedAPIKey bool
 	GeneratedSecret bool
+}
+
+// DirectDocuments reports whether plain rewritten HTML may be served at /p/.
+// An empty Documents value means "not configured": fall back to the legacy
+// --raw-documents switch so programmatically built configs keep working.
+func (c *Config) DirectDocuments() bool {
+	if c.Documents == "" {
+		return c.RawDocuments
+	}
+	return c.Documents != "envelope"
+}
+
+// EnvelopeDocuments reports whether the encrypted JSON channel is enabled.
+func (c *Config) EnvelopeDocuments() bool {
+	if c.Documents == "" {
+		return true
+	}
+	return c.Documents != "direct"
+}
+
+// ServeUI reports whether the embedded frontend is served.
+func (c *Config) ServeUI() bool {
+	return c.Serve == "" || c.Serve == "all" || c.Serve == "frontend"
+}
+
+// ServeProxy reports whether /p/ and the HTTP API are served.
+func (c *Config) ServeProxy() bool {
+	return c.Serve == "" || c.Serve == "all" || c.Serve == "backend"
 }
 
 func envStr(k, def string) string {
@@ -112,6 +143,9 @@ func Load(args []string) (*Config, error) {
 		TLSAuto:          envBool("AWP_TLS_AUTO", false),
 		TLSCert:          envStr("AWP_TLS_CERT", ""),
 		TLSKey:           envStr("AWP_TLS_KEY", ""),
+		Documents:        envStr("AWP_DOCUMENTS", "both"),
+		Serve:            envStr("AWP_SERVE", "all"),
+		ContentBase:      envStr("AWP_CONTENT_BASE", ""),
 	}
 
 	fs := flag.NewFlagSet("allwebproxy", flag.ContinueOnError)
@@ -136,6 +170,9 @@ func Load(args []string) (*Config, error) {
 	fs.BoolVar(&c.TLSAuto, "tls-auto", c.TLSAuto, "serve HTTPS using a self-signed certificate kept in the state dir")
 	fs.StringVar(&c.TLSCert, "tls-cert", c.TLSCert, "PEM certificate file (with --tls-key) to serve HTTPS")
 	fs.StringVar(&c.TLSKey, "tls-key", c.TLSKey, "PEM private key file (with --tls-cert) to serve HTTPS")
+	fs.StringVar(&c.Documents, "documents", c.Documents, "document mode: direct (plain rewritten HTML), envelope (encrypted JSON only), both")
+	fs.StringVar(&c.Serve, "serve", c.Serve, "what to serve: all, frontend (UI only), backend (proxy + API only, no UI)")
+	fs.StringVar(&c.ContentBase, "content-base", c.ContentBase, "public base URL of the proxied content when it is served from another origin")
 
 	apiKey := fs.String("api-key", envStr("AWP_API_KEY", ""), "shared key required by the frontend (comma separated list for rotation)")
 	secret := fs.String("secret", envStr("AWP_SECRET", ""), "server secret used to derive session hashes and envelope keys")
@@ -172,6 +209,32 @@ func Load(args []string) (*Config, error) {
 		c.UpstreamTimeout = 30 * time.Second
 	}
 	c.PublicBase = strings.TrimRight(strings.TrimSpace(c.PublicBase), "/")
+
+	// --raw-documents=false is the legacy spelling of --documents=envelope.
+	rawSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "raw-documents" {
+			rawSet = true
+		}
+	})
+	if rawSet && !c.RawDocuments {
+		c.Documents = "envelope"
+	}
+	c.Documents = strings.ToLower(strings.TrimSpace(c.Documents))
+	switch c.Documents {
+	case "direct", "envelope", "both":
+	default:
+		return nil, fmt.Errorf("invalid --documents %q (want direct, envelope or both)", c.Documents)
+	}
+	c.RawDocuments = c.Documents != "envelope"
+
+	c.Serve = strings.ToLower(strings.TrimSpace(c.Serve))
+	switch c.Serve {
+	case "all", "frontend", "backend":
+	default:
+		return nil, fmt.Errorf("invalid --serve %q (want all, frontend or backend)", c.Serve)
+	}
+	c.ContentBase = strings.TrimRight(strings.TrimSpace(c.ContentBase), "/")
 
 	// Persistence defaults to <state-dir>/sessions.json; "off"/"none" disables it.
 	c.PersistFile = strings.TrimSpace(c.PersistFile)

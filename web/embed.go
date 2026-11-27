@@ -88,6 +88,22 @@ func ShareError(title, detail string) []byte {
 	return b.Bytes()
 }
 
+// BootHandler serves only the injected bootstrap script. A backend-only
+// deployment still needs it: every proxied document loads it.
+func BootHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := BootScript()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		_, _ = w.Write(data)
+	})
+}
+
 // Handler serves the frontend, falling back to index.html for unknown paths.
 func Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

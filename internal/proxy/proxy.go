@@ -299,6 +299,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess.SetScheme(upURL.Host, upURL.Scheme)
 
 	envelope := strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderMode)), ModeEnvelope)
+	if envelope && !p.cfg.EnvelopeDocuments() {
+		p.fail(w, r, http.StatusBadRequest, "envelope mode is disabled on this server (--documents=direct)")
+		return
+	}
 	if envelope {
 		// Envelope responses are encrypted with a key derived from the credential
 		// the client presented, so it must be valid before we do any work. A
@@ -404,8 +408,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ct := resp.Header.Get("Content-Type")
 	kind := kindOf(ct)
+	// A playlist is never encrypted: the video element or hls.js fetches it
+	// itself and cannot decrypt anything.
+	if kind != "html" && IsPlaylist(upURL.Path, ct) {
+		kind = "hls"
+	}
 
-	if envelope {
+	if envelope && kind != "hls" {
 		p.serveEnvelope(w, r, sess, upURL, resp, kind, wrap, start)
 		return
 	}
@@ -475,7 +484,7 @@ func (p *Proxy) buildUpstreamRequest(ctx context.Context, r *http.Request, upURL
 			continue
 		}
 		switch strings.ToLower(k) {
-		case "host", "cookie", "content-length", "accept-encoding", "origin", "referer",
+		case "host", "cookie", "content-length", "accept-encoding", "referer",
 			// The shared key is a proxy credential: it must never reach upstream.
 			"x-api-key", "x-awp-key":
 			continue
@@ -507,11 +516,17 @@ func (p *Proxy) buildUpstreamRequest(ctx context.Context, r *http.Request, upURL
 		}
 		req.Header.Set("Cookie", b.String())
 	}
-	// Text responses are rewritten, so ask for something we can decompress.
-	if envelope || isTextual(req.Header.Get("Accept")) {
+	// Content that gets rewritten has to be readable, so ask for gzip only.
+	// Everything else is streamed verbatim and keeps the client's encodings.
+	if envelope || wantsRewrite(r, upURL) {
 		req.Header.Set("Accept-Encoding", "gzip")
 	} else if ae := r.Header.Get("Accept-Encoding"); ae != "" {
 		req.Header.Set("Accept-Encoding", ae)
+	}
+	// A page served from the proxy is, as far as the origin is concerned, that
+	// origin: replay Origin so CORS and CSRF checks on the far side still pass.
+	if o := strings.TrimSpace(r.Header.Get("Origin")); o != "" && !strings.EqualFold(o, "null") {
+		req.Header.Set("Origin", upURL.Scheme+"://"+upURL.Host)
 	}
 	return req, nil
 }
@@ -554,6 +569,19 @@ func isHopHeader(k string) bool {
 		return true
 	}
 	return false
+}
+
+// wantsRewrite reports whether the response for this request is likely to be
+// rewritten (and therefore must be readable rather than pre-compressed).
+func wantsRewrite(r *http.Request, upURL *url.URL) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "document") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		return true
+	}
+	p := strings.ToLower(upURL.Path)
+	return strings.HasSuffix(p, ".css") || strings.HasSuffix(p, ".m3u8") || strings.HasSuffix(p, ".m3u")
 }
 
 func isTextual(accept string) bool {
@@ -624,7 +652,7 @@ func (p *Proxy) serveEnvelope(w http.ResponseWriter, r *http.Request, sess *sess
 	switch kind {
 	case "html":
 		body = RewriteHTML(body, upURL, wrap)
-		body = p.injectDoc(r, body, wrap(upURL))
+		body = p.injectDoc(r, body, wrap(upURL), false)
 	case "css":
 		body = RewriteCSS(body, upURL, wrap)
 	}
@@ -670,8 +698,8 @@ func (p *Proxy) writeEnvelope(w http.ResponseWriter, sess *session.Session, apiK
 }
 
 func (p *Proxy) serveStatic(w http.ResponseWriter, r *http.Request, sess *session.Session, upURL *url.URL, resp *http.Response, kind string, wrap WrapFunc, start time.Time) {
-	if kind == "html" && !p.cfg.RawDocuments {
-		p.fail(w, r, http.StatusForbidden, "documents must be requested through the frontend")
+	if kind == "html" && !p.cfg.DirectDocuments() {
+		p.fail(w, r, http.StatusForbidden, "documents must be requested through the frontend (--documents=envelope)")
 		return
 	}
 	for k, vs := range resp.Header {
@@ -684,10 +712,14 @@ func (p *Proxy) serveStatic(w http.ResponseWriter, r *http.Request, sess *sessio
 	}
 	w.Header().Set("Access-Control-Allow-Origin", p.cfg.CORSOrigin)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if kind == "html" {
+		// The proxy path carries the session hash: never leak it to a third
+		// party through Referer.
+		w.Header().Set("Referrer-Policy", "same-origin")
+	}
 
-	needRewrite := kind == "html" || kind == "css"
+	needRewrite := kind == "html" || kind == "css" || kind == "hls"
 	if !needRewrite {
-		w.Header().Del("Content-Length")
 		w.WriteHeader(resp.StatusCode)
 		if r.Method != http.MethodHead {
 			_, _ = io.Copy(w, resp.Body)
@@ -699,22 +731,25 @@ func (p *Proxy) serveStatic(w http.ResponseWriter, r *http.Request, sess *sessio
 	body, err := readLimited(resp, p.cfg.MaxDocumentBytes)
 	if err != nil {
 		if errors.Is(err, errTooLarge) {
-			// Too big to rewrite: fall back to a straight stream.
-			w.Header().Del("Content-Length")
-			w.WriteHeader(resp.StatusCode)
-			if r.Method != http.MethodHead {
-				_, _ = io.Copy(w, resp.Body)
-			}
+			// The body has already been partially consumed, so it cannot be
+			// streamed on: say so instead of handing over a truncated document.
+			p.fail(w, r, http.StatusBadGateway, "response too large to rewrite (limit "+strconv.FormatInt(p.cfg.MaxDocumentBytes, 10)+" bytes)")
 			return
 		}
 		p.fail(w, r, http.StatusBadGateway, "read upstream body: "+err.Error())
 		return
 	}
-	if kind == "html" {
+	switch kind {
+	case "html":
 		body = RewriteHTML(body, upURL, wrap)
-		body = p.injectDoc(r, body, wrap(upURL))
-	} else {
+		body = p.injectDoc(r, body, wrap(upURL), true)
+	case "css":
 		body = RewriteCSS(body, upURL, wrap)
+	case "hls":
+		body = RewritePlaylist(body, upURL, wrap)
+		if !IsPlaylist("", resp.Header.Get("Content-Type")) {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		}
 	}
 	w.Header().Del("Content-Length")
 	w.Header().Del("Content-Encoding")
@@ -731,8 +766,7 @@ func isStrippedHeader(k string) bool {
 	case "content-security-policy", "content-security-policy-report-only", "x-frame-options",
 		"strict-transport-security", "clear-site-data", "alt-svc", "report-to", "nel",
 		"cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy",
-		"set-cookie", "set-cookie2", "public-key-pins", "expect-ct", "content-encoding",
-		"content-length", "connection":
+		"set-cookie", "set-cookie2", "public-key-pins", "expect-ct", "connection":
 		return true
 	}
 	return false

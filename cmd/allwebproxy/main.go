@@ -59,8 +59,13 @@ func run() error {
 	apiSrv := api.New(cfg, store, p, log, shares)
 
 	mux := http.NewServeMux()
-	apiSrv.Register(mux)
-	mux.Handle("/p/", p)
+	if cfg.ServeProxy() {
+		apiSrv.Register(mux)
+		mux.Handle("/p/", p)
+		// Proxied documents reference the bootstrap script, so a backend-only
+		// deployment still has to serve it.
+		mux.Handle(web.BootPath, web.BootHandler())
+	}
 	if certFile != "" {
 		// A self-signed deployment is only usable once the client trusts the
 		// certificate, so hand out the public half over plain HTTP too.
@@ -81,7 +86,11 @@ func run() error {
 			w.Write(b)
 		})
 	}
-	mux.Handle("/", web.Handler())
+	if cfg.ServeUI() {
+		mux.Handle("/", web.Handler())
+	} else {
+		mux.Handle("/", backendOnly(cfg))
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -185,12 +194,61 @@ func tlsHosts(cfg *config.Config) []string {
 	return hosts
 }
 
+func serveLabel(cfg *config.Config) string {
+	serve := cfg.Serve
+	switch serve {
+	case "all":
+		serve = "frontend + backend"
+	case "frontend":
+		serve = "frontend only"
+	case "backend":
+		serve = "backend only (no UI)"
+	}
+	docs := cfg.Documents
+	switch docs {
+	case "both":
+		docs = "envelope + direct"
+	case "direct":
+		docs = "direct only"
+	case "envelope":
+		docs = "envelope only"
+	}
+	return serve + ", documents: " + docs
+}
+
+// backendOnly is the root handler of a --serve=backend deployment: no UI, just
+// a short note telling an operator what this port is for.
+func backendOnly(cfg *config.Config) http.Handler {
+	body := []byte("allwebproxy " + config.Version + " (backend only)\n" +
+		"\n" +
+		"no web UI is served here.\n" +
+		"create a session: POST /api/session with {\"uid\":\"...\",\"url\":\"...\"}\n" +
+		"then open the returned entry URL, or open a share link under /s/.\n")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			h.Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Write(body)
+	})
+}
+
 func printBanner(cfg *config.Config, addr string, scheme string) {
 	w := os.Stdout
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  allwebproxy "+config.Version)
 	fmt.Fprintln(w, "  ------------------------------------------")
 	fmt.Fprintf(w, "  listen      : %s://%s\n", scheme, addr)
+	fmt.Fprintf(w, "  mode        : %s\n", serveLabel(cfg))
 	if cfg.PublicBase != "" {
 		fmt.Fprintf(w, "  public base : %s\n", cfg.PublicBase)
 	}

@@ -15,6 +15,8 @@
     active: 'awp.active',
     uid: 'awp.uid',
     trusted: 'awp.trusted',
+    direct: 'awp.direct',
+    proxyAll: 'awp.proxyall',
     verbose: 'awp.verbose'
   };
 
@@ -23,6 +25,12 @@
     activeId: '',
     uid: '',
     trusted: false,
+    direct: true,
+    proxyAll: true,
+    loadTimer: 0,
+    directActive: false,
+    info: {},
+    suppressPush: false,
     verbose: false,
     session: null,
     history: [],
@@ -44,7 +52,7 @@
       'reloadBtn', 'urlInput', 'goBtn', 'statusDot', 'statusText', 'modeBadge', 'hashBadge',
       'welcome', 'welcomeWarn', 'frame', 'logPanel', 'logBody', 'clearLogBtn', 'closeLogBtn',
       'manageModal', 'backendList', 'addBackendForm', 'useThisOriginBtn', 'settingsModal',
-      'uidInput', 'trustedToggle', 'verboseToggle', 'saveSettingsBtn',
+      'uidInput', 'trustedToggle', 'directToggle', 'proxyAllToggle', 'verboseToggle', 'saveSettingsBtn',
       'heroForm', 'heroInput', 'heroGoBtn', 'heroConsoleBtn', 'heroCryptoBtn',
       'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
       'consoleBtn', 'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
@@ -92,9 +100,25 @@
       localStorage.setItem(LS.uid, state.uid);
     }
     state.trusted = localStorage.getItem(LS.trusted) === '1';
+    // Direct loading is the default: it is the only mode where a heavy SPA
+    // (Google, YouTube) sees a real origin, real storage and real history.
+    state.direct = localStorage.getItem(LS.direct) !== '0';
+  state.proxyAll = localStorage.getItem(LS.proxyAll) !== '0';
     state.verbose = localStorage.getItem(LS.verbose) === '1';
 
-    if (!state.backends.length) {
+    var qb = paramBase();
+    if (qb) {
+      var known = null;
+      for (var i = 0; i < state.backends.length; i++) {
+        if (trimBase(state.backends[i].base) === qb) { known = state.backends[i]; break; }
+      }
+      if (!known) {
+        known = { id: randomId(), name: hostOf(qb), base: qb, key: '' };
+        state.backends.push(known);
+        writeJSON(LS.backends, state.backends);
+      }
+      state.activeId = known.id;
+    } else if (!state.backends.length) {
       state.backends.push({
         id: randomId(),
         name: location.host || '本机',
@@ -210,6 +234,27 @@
     return String(base || '').replace(/\/+$/, '');
   }
 
+  // paramBase reads ?base=https://backend:18080 from the shell URL. That is how a
+  // frontend-only deployment (--serve=frontend) is pointed at its backend.
+  function paramBase() {
+    var raw = '';
+    try { raw = new URLSearchParams(location.search).get('base') || ''; } catch (e) { raw = ''; }
+    raw = String(raw).trim();
+    if (!raw) { return ''; }
+    if (!/^https?:\/\//i.test(raw)) { raw = 'https://' + raw; }
+    try {
+      var u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') { return ''; }
+      return trimBase(u.origin + u.pathname.replace(/\/+$/, ''));
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function hostOf(base) {
+    try { return new URL(base).host; } catch (e) { return String(base); }
+  }
+
   function humanSize(n) {
     if (n == null) { return ''; }
     if (n < 1024) { return n + ' B'; }
@@ -274,6 +319,12 @@
   /* ---------- rendering ---------- */
 
   function sandboxAttr() {
+    if (state.directActive) {
+      // Direct mode serves the page from this very origin, so allow-same-origin
+      // is required for it to work at all. Top navigation stays blocked, so a
+      // proxied site cannot replace the shell with its own page.
+      return 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads allow-popups-to-escape-sandbox';
+    }
     if (state.trusted) {
       return 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads allow-top-navigation-by-user-activation';
     }
@@ -286,6 +337,7 @@
 
   function renderEnvelope(env, proxyUrl, opts) {
     opts = opts || {};
+    state.directActive = false;
     var be = activeBackend();
     if (!be) { throw new Error('没有可用的后端'); }
     if (!state.session || state.session.hash !== env.hash) {
@@ -390,6 +442,18 @@
     return String(url).indexOf(prefix) === 0;
   }
 
+  // guessScheme mirrors the backend heuristic so the address bar shows the same
+  // scheme the proxy will actually try: 443 -> https, 80 or any other explicit
+  // port -> http, no port -> https.
+  function guessScheme(host) {
+    var m = /:(\d+)$/.exec(String(host || ''));
+    if (!m) { return 'https'; }
+    var port = parseInt(m[1], 10);
+    if (port === 443) { return 'https'; }
+    if (port > 0) { return 'http'; }
+    return 'https';
+  }
+
   function proxyToUpstream(url) {
     try {
       var u = new URL(url);
@@ -398,7 +462,7 @@
       if (parts.length < 4 || parts[1] !== 'p') { return url; }
       var host = parts[3];
       var rest = parts.slice(4).join('/');
-      var scheme = state.schemes[host] || 'https';
+      var scheme = state.schemes[host] || guessScheme(host);
       return scheme + '://' + host + '/' + rest + (u.search || '') + (u.hash || '');
     } catch (e) {
       return url;
@@ -454,10 +518,117 @@
     return Promise.resolve(env);
   }
 
+  // useDirect decides whether a proxy URL is loaded by the browser itself
+  // (direct mode) or fetched and decrypted here (envelope mode). The server
+  // advertises which document modes it accepts via /api/info.
+  function useDirect() {
+    var be = activeBackend();
+    var info = be && state.info[be.id];
+    if (info && info.documents === 'direct') { return true; }
+    if (info && info.documents === 'envelope') { return false; }
+    return !!state.direct;
+  }
+
+  function fetchInfo(be) {
+    if (!be || !be.key || state.share) { return Promise.resolve(null); }
+    return rawRequest(be, 'GET', '/api/info', null).then(function (res) {
+      if (res.json && res.json.ok) { state.info[be.id] = res.json; }
+      return res.json;
+    }).catch(function () { return null; });
+  }
+
+  // loadDirect hands the proxy URL to the iframe and lets the browser do the
+  // rest: real origin, real cookies, real navigation. The shell only mirrors
+  // the address bar and keeps its own history list.
+  function loadDirect(proxyUrl, opts) {
+    opts = opts || {};
+    var be = activeBackend();
+    if (!be) { return Promise.reject(new Error('没有可用的后端')); }
+    hideWelcome();
+    state.directActive = true;
+    var hash = '';
+    try {
+      var parts = new URL(proxyUrl).pathname.split('/');
+      if (parts.length > 2 && parts[1] === 'p') { hash = parts[2]; }
+    } catch (e) {}
+    if (hash && (!state.session || state.session.hash !== hash)) {
+      state.session = { hash: hash, proxyBase: trimBase(be.base) + '/p/' + hash + '/' };
+    }
+    state.current = { proxyUrl: proxyUrl, upstream: proxyToUpstream(proxyUrl), kind: 'direct', hash: hash };
+    if (state.current.upstream) { rememberScheme(state.current.upstream); }
+    state.suppressPush = !opts.push;
+    applySandbox();
+    setStatus('直连加载…', 'busy');
+    // A site can keep a subresource hanging forever (media players, long polls),
+    // and then the frame's load event never fires. Do not leave the status stuck.
+    clearTimeout(state.loadTimer);
+    state.loadTimer = setTimeout(function () {
+      var t = el.statusText.textContent || '';
+      if (t.indexOf('直连加载') === 0) { setStatus('直连 · 已渲染（部分资源较慢）', 'ok'); }
+    }, 6000);
+    el.frame.removeAttribute('srcdoc');
+    el.frame.src = proxyUrl;
+    el.urlInput.value = state.current.upstream;
+    setBadges(hash, '直连模式');
+    updateShareHud();
+    updateNavButtons();
+    if (opts.push) { pushHistory(proxyUrl, state.current.upstream, hash); }
+    log('debug', '直连 ' + proxyUrl);
+    return Promise.resolve(null);
+  }
+
+  // onFrameLoad keeps the address bar and history in sync with the document the
+  // browser just loaded inside the iframe.
+  function onFrameLoad() {
+    if (!state.directActive) { return; }
+    clearTimeout(state.loadTimer);
+    var win = null;
+    var href = '';
+    try { win = el.frame.contentWindow; href = win.location.href; } catch (e) { href = ''; }
+    if (!href || href.indexOf('about:') === 0) {
+      // Cross-origin backend (--serve=frontend pointing at a remote --serve=backend):
+      // the frame is not readable, so in-page navigation arrives by postMessage and
+      // all we can report here is that the document finished loading.
+      if (!href) { setStatus('直连 · 已加载（跨域后端）', 'ok'); }
+      return;
+    }
+    var be = activeBackend();
+    var prefix = (be ? trimBase(be.base) : location.origin) + '/p/';
+    if (href.indexOf(prefix) < 0) {
+      // The document ended up outside the proxy path space (a script wrote a URL
+      // that resolved against the wrong base). Do not copy that dead URL into the
+      // address bar; the page keeps working, and the next real navigation fixes it.
+      return;
+    }
+    var upstream = proxyToUpstream(href);
+    var hash = (state.current && state.current.hash) || '';
+    state.current = { proxyUrl: href, upstream: upstream, kind: 'direct', hash: hash };
+    el.urlInput.value = upstream;
+    if (state.suppressPush) {
+      state.suppressPush = false;
+    } else if (!state.history.length || state.history[state.hIndex].proxyUrl !== href) {
+      pushHistory(href, upstream, hash);
+    }
+    updateNavButtons();
+    var size = '';
+    try {
+      var nav = win.performance.getEntriesByType('navigation')[0];
+      if (nav && nav.encodedBodySize) { size = humanSize(nav.encodedBodySize); }
+    } catch (e) {}
+    var kind = 'html';
+    try { kind = String(win.document.contentType || 'text/html').split('/').pop(); } catch (e) {}
+    setStatus('直连 · ' + kind + (size ? ' · ' + size : ''), 'ok');
+    try {
+      if (win.document.title) { document.title = win.document.title + ' - AllWebProxy'; }
+    } catch (e) {}
+    updateShareHud();
+  }
+
   function loadProxyUrl(proxyUrl, opts) {
     opts = opts || {};
     var be = activeBackend();
     if (!be) { return Promise.reject(new Error('没有可用的后端')); }
+    if (useDirect()) { return loadDirect(proxyUrl, opts); }
     var depth = opts.depth || 0;
     if (depth > 12) { return Promise.reject(new Error('跳转次数过多，已中止')); }
     setStatus('加载中…', 'busy');
@@ -571,7 +742,10 @@
         submitForm(d);
         break;
       case 'url':
-        el.urlInput.value = proxyToUpstream(d.url);
+        var upstream = proxyToUpstream(d.url);
+        el.urlInput.value = upstream;
+        if (state.directActive && state.current) { state.current.upstream = upstream; }
+        updateShareHud();
         break;
       case 'title':
         if (d.title) { document.title = d.title + ' - AllWebProxy'; }
@@ -1070,8 +1244,11 @@
       state.activeId = el.backendSelect.value;
       localStorage.setItem(LS.active, state.activeId);
       renderBackends();
+      fetchInfo(activeBackend());
       showWelcomeIfNeeded();
     };
+
+    el.frame.onload = function () { onFrameLoad(); };
 
     el.brandHome.onclick = function () { showWelcome(''); };
     el.manageBtn.onclick = function () { renderBackends(); openModal('manageModal'); };
@@ -1162,12 +1339,22 @@
       }
       state.trusted = el.trustedToggle.checked;
       localStorage.setItem(LS.trusted, state.trusted ? '1' : '0');
+      state.direct = el.directToggle.checked;
+      localStorage.setItem(LS.direct, state.direct ? '1' : '0');
+      state.proxyAll = el.proxyAllToggle.checked;
+      localStorage.setItem(LS.proxyAll, state.proxyAll ? '1' : '0');
       state.verbose = el.verboseToggle.checked;
       localStorage.setItem(LS.verbose, state.verbose ? '1' : '0');
       applySandbox();
-      setBadges(state.session && state.session.hash, state.trusted ? '同源模式' : '沙箱模式');
+      setBadges(state.session && state.session.hash,
+        state.directActive ? '直连模式' : (state.trusted ? '同源模式' : '沙箱模式'));
       closeModal('settingsModal');
       log('debug', '设置已保存 uid=' + state.uid + ' trusted=' + state.trusted);
+      // boot.js reads awp.proxyall when the document parses, so an already
+      // loaded page needs one more navigation to pick the new value up.
+      if (state.directActive && state.current && state.current.proxyUrl) {
+        loadDirect(state.current.proxyUrl, { push: false });
+      }
     };
 
     el.backBtn.onclick = function () {
@@ -1215,6 +1402,8 @@
   function openSettings() {
     el.uidInput.value = state.uid;
     el.trustedToggle.checked = state.trusted;
+    el.directToggle.checked = state.direct;
+    el.proxyAllToggle.checked = state.proxyAll;
     el.verboseToggle.checked = state.verbose;
     openModal('settingsModal');
   }
@@ -1226,10 +1415,24 @@
     applySandbox();
     bind();
     renderBackends();
+    fetchInfo(activeBackend());
     updateNavButtons();
     setBadges('', state.trusted ? '同源模式' : '沙箱模式');
     showWelcomeIfNeeded();
     log('debug', 'frontend ready, uid=' + state.uid + ', backends=' + state.backends.length);
+
+    // A frontend-only shell reached through ?base= has no key yet: ask once so the
+    // operator does not have to dig into the backend manager first.
+    var bootBe = activeBackend();
+    if (paramBase() && bootBe && !bootBe.key && !state.share) {
+      var typed = window.prompt('输入后端 ' + bootBe.name + ' 的密钥', '');
+      if (typed !== null) {
+        bootBe.key = typed.trim();
+        saveBackends();
+        renderBackends();
+        fetchInfo(bootBe);
+      }
+    }
 
     if (state.sharePending) {
       enterShare(window.__AWP_SHARE__).catch(function (err) {
