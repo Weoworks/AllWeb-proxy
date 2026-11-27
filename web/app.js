@@ -51,7 +51,7 @@
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
       'shareBannerText', 'shareBtn', 'shareModal', 'shareTarget', 'shareTtl',
       'shareCreateBtn', 'shareResult', 'shareMeta', 'shareLink', 'shareCopyBtn',
-      'shareOpenBtn', 'shareRevokeBtn'].forEach(function (id) {
+      'shareOpenBtn', 'shareRevokeBtn', 'shareHud', 'shareHudHost'].forEach(function (id) {
         el[id] = $(id);
       });
   }
@@ -332,6 +332,7 @@
       hash: env.hash
     };
     if (env.url) { rememberScheme(env.url); }
+    updateShareHud();
 
     el.urlInput.value = env.url || '';
     setBadges(env.hash, state.trusted ? '同源模式' : '沙箱模式');
@@ -764,6 +765,19 @@
     });
   }
 
+  // The share view hides the whole shell, so this floating pill is the only
+  // place a visitor can read where they are. Track the host of whatever page is
+  // on screen, not the host the link was minted for: a shared site may hop to a
+  // sibling host inside its own scope.
+  function updateShareHud() {
+    if (!state.share || !el.shareHudHost) { return; }
+    var host = "";
+    if (state.current && state.current.upstream) {
+      try { host = new URL(state.current.upstream).host; } catch (e) { host = ""; }
+    }
+    el.shareHudHost.textContent = host || state.share.host || "";
+  }
+
   function enterShare(payload) {
     var s = payload.share || {};
     state.sharePending = false;
@@ -790,6 +804,11 @@
       el.shareBannerText.textContent = "只可访问 " + state.share.host +
         " 及其子域 · 有效期至 " + shareExpiryText(state.share.expiresAt);
     }
+    if (el.shareHud) {
+      el.shareHud.title = "只可访问 " + state.share.host + " 及其子域 · 有效期至 " +
+        shareExpiryText(state.share.expiresAt);
+    }
+    updateShareHud();
     if (el.uidInput) { el.uidInput.disabled = true; }
     hideWelcome();
     setBadges(payload.hash, "分享模式");

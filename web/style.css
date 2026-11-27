@@ -583,7 +583,49 @@ body.is-share #shareBtn,
 body.is-share #consoleBtn,
 body.is-share #heroManageBtn,
 body.is-share #heroConsoleBtn { display: none !important; }
-body.is-share #shareBanner { margin-top: 2px; }
+/* A share visitor gets the page and nothing else: the whole shell (topbar,
+ * address bar, status strip, scope banner) collapses and the stage becomes the
+ * viewport. The only chrome left is a floating pill with the site host. */
+body.is-share .topbar,
+body.is-share .omnibox,
+body.is-share .share-banner,
+body.is-share .statusbar { display: none !important; }
+body.is-share .stage { position: fixed; inset: 0; }
+.share-hud {
+  position: fixed;
+  top: 14px;
+  left: 14px;
+  z-index: 60;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  max-width: 46vw;
+  padding: 5px 12px 5px 5px;
+  border-radius: 999px;
+  background: rgba(12, 16, 24, .72);
+  border: 1px solid rgba(120, 150, 220, .28);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, .35);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+body.is-share .share-hud { display: inline-flex; }
+.share-hud-logo {
+  flex: 0 0 auto;
+  font: 600 10.5px/1 var(--mono);
+  letter-spacing: .06em;
+  color: #fff;
+  background: linear-gradient(135deg, #4f7cff, #7b4dff);
+  padding: 5px 7px;
+  border-radius: 999px;
+}
+.share-hud-host {
+  font: 12px/1 var(--mono);
+  color: #dfe7f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .share-controls {
   display: grid;
   grid-template-columns: minmax(120px, 180px) auto;
