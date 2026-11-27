@@ -519,6 +519,9 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
   `www.gstatic.com` 的依赖都经代理取回），但 reCAPTCHA 会把 iframe 的 origin 和密钥
   注册的域名比对，而代理页面的 origin 是代理自己的域名，所以它拒绝工作。这是 Google 侧的
   域名校验，反向代理无法绕过；需要验证码的站点只能先直连。
+- **Google 搜索可能落到 `/sorry` 拦截页**：Google 按客户端 IP 判断「异常流量」，机房 /
+  云服务器 IP 触发得很频繁。代理本身是正常的（拦截页照样完整送达、链接照样重写，换
+  DuckDuckGo 或换住宅 IP 就正常），要降低概率就别在短时间内反复搜索。
 - **WebSocket 是裸隧道**：握手与之后的字节双向透传，代理不解析帧、不做压缩协商。
   Origin 会被改写成上游地址，Cookie 从服务端 jar 取。页面里的 `new WebSocket()`
   依赖注入的 boot 脚本改写，所以在 boot 执行**之前**就建立的连接会直连失败。
