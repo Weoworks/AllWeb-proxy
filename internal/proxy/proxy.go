@@ -470,7 +470,19 @@ func (p *Proxy) retryOtherScheme(ctx context.Context, r *http.Request, host, upP
 func (p *Proxy) buildUpstreamRequest(ctx context.Context, r *http.Request, upURL *url.URL, sess *session.Session, envelope bool) (*http.Request, error) {
 	var body io.Reader
 	if r.Body != nil && r.ContentLength != 0 && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		body = http.MaxBytesReader(nil, r.Body, p.cfg.MaxAssetBytes)
+		// Buffer the body up front. A reader of unknown length makes Go fall
+		// back to chunked transfer encoding, and some origins then stall
+		// instead of answering: youtubei/v1/player used to sit there until the
+		// 30s upstream deadline and come back as a 502.
+		limit := p.cfg.MaxAssetBytes
+		buf, rerr := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if rerr != nil {
+			return nil, fmt.Errorf("read request body: %w", rerr)
+		}
+		if int64(len(buf)) > limit {
+			return nil, fmt.Errorf("request body larger than %d bytes", limit)
+		}
+		body = bytes.NewReader(buf)
 	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, upURL.String(), body)
 	if err != nil {
@@ -728,12 +740,29 @@ func (p *Proxy) serveStatic(w http.ResponseWriter, r *http.Request, sess *sessio
 		return
 	}
 
-	body, err := readLimited(resp, p.cfg.MaxDocumentBytes)
+	// Stylesheets and playlists may be much larger than a document: they are
+	// rewritten the same way but the asset limit applies.
+	limit := p.cfg.MaxDocumentBytes
+	if kind != "html" && p.cfg.MaxAssetBytes > limit {
+		limit = p.cfg.MaxAssetBytes
+	}
+	if resp.ContentLength > limit && kind != "html" {
+		// Too big to rewrite in memory. Hand it over untouched instead of
+		// failing: a 3MB stylesheet still has to reach the browser, and the
+		// only cost is that its own url() references stay un-rewritten.
+		w.WriteHeader(resp.StatusCode)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, resp.Body)
+		}
+		p.log.Warn("passthrough", "url", upURL.String(), "kind", kind, "bytes", resp.ContentLength)
+		return
+	}
+	body, err := readLimited(resp, limit)
 	if err != nil {
 		if errors.Is(err, errTooLarge) {
 			// The body has already been partially consumed, so it cannot be
 			// streamed on: say so instead of handing over a truncated document.
-			p.fail(w, r, http.StatusBadGateway, "response too large to rewrite (limit "+strconv.FormatInt(p.cfg.MaxDocumentBytes, 10)+" bytes)")
+			p.fail(w, r, http.StatusBadGateway, "response too large to rewrite (limit "+strconv.FormatInt(limit, 10)+" bytes)")
 			return
 		}
 		p.fail(w, r, http.StatusBadGateway, "read upstream body: "+err.Error())

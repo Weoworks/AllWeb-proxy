@@ -28,6 +28,7 @@
     direct: true,
     proxyAll: true,
     loadTimer: 0,
+    swWait: {},
     directActive: false,
     info: {},
     suppressPush: false,
@@ -49,7 +50,7 @@
   var el = {};
   function grab() {
     ['verLabel', 'backendSelect', 'manageBtn', 'settingsBtn', 'logBtn', 'backBtn', 'fwdBtn',
-      'reloadBtn', 'urlInput', 'goBtn', 'statusDot', 'statusText', 'modeBadge', 'hashBadge',
+      'reloadBtn', 'newTabBtn', 'urlInput', 'goBtn', 'statusDot', 'statusText', 'modeBadge', 'hashBadge',
       'welcome', 'welcomeWarn', 'frame', 'logPanel', 'logBody', 'clearLogBtn', 'closeLogBtn',
       'manageModal', 'backendList', 'addBackendForm', 'useThisOriginBtn', 'settingsModal',
       'uidInput', 'trustedToggle', 'directToggle', 'proxyAllToggle', 'verboseToggle', 'saveSettingsBtn',
@@ -540,6 +541,34 @@
   // loadDirect hands the proxy URL to the iframe and lets the browser do the
   // rest: real origin, real cookies, real navigation. The shell only mirrors
   // the address bar and keeps its own history list.
+  // ensureServiceWorker registers the direct-mode worker (/sw.js) on the origin
+  // that actually serves /p/. Without it a page's runtime root-relative URLs
+  // ("/s/desktop/.../base.js") would hit the shell, and heavy sites would render
+  // an empty frame. Registration is best effort: on http, on a self-signed
+  // certificate the visitor has not trusted, or on a cross-origin backend it
+  // simply resolves to null and direct mode keeps working the old way.
+  function ensureServiceWorker(be) {
+    if (!be || !navigator.serviceWorker || !navigator.serviceWorker.register) { return Promise.resolve(null); }
+    var base = trimBase(be.base);
+    if (base.indexOf(location.origin) !== 0) { return Promise.resolve(null); }
+    if (state.swWait[base]) { return state.swWait[base]; }
+    var p = new Promise(function (resolve) {
+      var done = false;
+      function finish() {
+        if (done) { return; }
+        done = true;
+        resolve(navigator.serviceWorker.controller ? 'controlled' : 'registered');
+      }
+      // A worker that never activates must not block navigation forever.
+      setTimeout(finish, 1500);
+      navigator.serviceWorker.register(base + '/sw.js', { scope: '/' })
+        .then(function () { return navigator.serviceWorker.ready; })
+        .then(finish, finish);
+    });
+    state.swWait[base] = p;
+    return p;
+  }
+
   function loadDirect(proxyUrl, opts) {
     opts = opts || {};
     var be = activeBackend();
@@ -628,7 +657,14 @@
     opts = opts || {};
     var be = activeBackend();
     if (!be) { return Promise.reject(new Error('没有可用的后端')); }
-    if (useDirect()) { return loadDirect(proxyUrl, opts); }
+    if (useDirect()) {
+      var be = activeBackend();
+      return ensureServiceWorker(be).then(function () {
+        return loadDirect(proxyUrl, opts);
+      }, function () {
+        return loadDirect(proxyUrl, opts);
+      });
+    }
     var depth = opts.depth || 0;
     if (depth > 12) { return Promise.reject(new Error('跳转次数过多，已中止')); }
     setStatus('加载中…', 'busy');
@@ -1379,6 +1415,25 @@
       updateNavButtons();
     };
 
+    // Heavy pages (video players especially) are far happier in a whole tab of
+    // their own: no shared main thread with this shell, no iframe sandbox.
+    el.newTabBtn.onclick = function () {
+      var cur = state.current;
+      if (cur && cur.proxyUrl) {
+        // A real anchor click opens a tab (window.open tends to become a popup
+        // window, which some browsers block outright).
+        var a = document.createElement('a');
+        a.href = cur.proxyUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } else {
+        setStatus('先打开一个网址，再用新标签查看', 'warn');
+      }
+    };
+
     el.reloadBtn.onclick = function () {
       var cur = state.current;
       if (cur && cur.proxyUrl) {
@@ -1416,6 +1471,9 @@
     bind();
     renderBackends();
     fetchInfo(activeBackend());
+    // Warm the direct-mode worker up while the visitor is still typing: by the
+    // time the first proxy URL loads, it already controls the origin.
+    ensureServiceWorker(activeBackend());
     updateNavButtons();
     setBadges('', state.trusted ? '同源模式' : '沙箱模式');
     showWelcomeIfNeeded();

@@ -51,6 +51,27 @@
     if (m) { proxyPrefix = '/p/' + m[1] + '/'; selfHost = m[2]; }
   } catch (e) { proxyPrefix = ''; }
 
+  // Exposed for troubleshooting ("why did the address bar change?"): which mode
+  // the document believes it is in and which prefix it maps into.
+  window.__AWP_STATE__ = { direct: direct, proxy: proxyOrigin, prefix: proxyPrefix, host: selfHost, self: selfUrl };
+
+  // Diagnostics: every URL the document tries to take is recorded (bounded), so
+  // a page that drifts out of the /p/ space can be traced from the shell.
+  function noteUrl(kind, value) {
+    try {
+      if (!window.__AWP_URLS) { window.__AWP_URLS = []; }
+      if (window.__AWP_URLS.length < 200) { window.__AWP_URLS.push(kind + ' ' + String(value)); }
+    } catch (e) {}
+  }
+
+  function insidePrefix(u) {
+    if (!proxyPrefix || typeof u !== 'string') { return false; }
+    try {
+      var x = new URL(u, selfUrl);
+      return x.host === proxyHost && x.pathname.indexOf(proxyPrefix) === 0;
+    } catch (e) { return false; }
+  }
+
   function isProxyUrl(u) {
     return typeof u === 'string' && new RegExp('/p/[^/]+/[^/]+').test(u);
   }
@@ -264,9 +285,18 @@
     var orig = history[name];
     if (typeof orig !== 'function') { return; }
     history[name] = function (state, title, url) {
+      noteUrl(name, url);
       var target = url;
-      if (url && direct) { target = mapURL(String(url)); }
+      if (url && direct) {
+        target = mapURL(String(url));
+        // A page must not be able to move its own URL out of the /p/ space:
+        // every relative URL after that would resolve against the shell, which
+        // is exactly how a rewritten SPA ends up loading nothing. Drop the URL
+        // instead of applying it when the mapping does not land inside.
+        if (!insidePrefix(target)) { target = null; }
+      }
       var r = orig.call(history, state, title, target);
+      noteUrl('now', location.href);
       if (url) {
         var full = absolute(String(url));
         if (full) { send({ type: 'url', url: direct ? mapURL(full) : full }); }
@@ -274,6 +304,75 @@
       return r;
     };
   });
+
+  /* ---------- navigation api ---------- */
+  // Chrome's Navigation API changes the current entry's URL without touching
+  // history.pushState, so the patch above never sees it. YouTube uses it for
+  // soft navigations; left alone it drops the document back onto the shell.
+  (function patchNavigation() {
+    if (!direct) { return; }
+    var nav = null;
+    try { nav = window.navigation; } catch (e) { nav = null; }
+    if (!nav) { return; }
+    var upd = nav.updateCurrentEntry;
+    if (typeof upd === 'function') {
+      nav.updateCurrentEntry = function (opts) {
+        if (opts && opts.url) {
+          var mapped = mapURL(String(opts.url));
+          noteUrl('updateCurrentEntry', String(opts.url) + ' => ' + mapped);
+          if (insidePrefix(mapped)) {
+            var copy = {};
+            for (var k in opts) { copy[k] = opts[k]; }
+            copy.url = mapped;
+            return upd.call(nav, copy);
+          }
+          return undefined;
+        }
+        return upd.call(nav, opts);
+      };
+    }
+    var go = nav.navigate;
+    if (typeof go === 'function') {
+      nav.navigate = function (target, opts) {
+        if (typeof target === 'string') {
+          target = mapURL(target);
+        } else if (target && target.url) {
+          var copy2 = { url: mapURL(String(target.url)) };
+          if ('state' in target) { copy2.state = target.state; }
+          if ('info' in target) { copy2.info = target.info; }
+          if ('history' in target) { copy2.history = target.history; }
+          target = copy2;
+        }
+        return go.call(nav, target, opts);
+      };
+    }
+  })();
+
+  // A change nobody announced through history or the Navigation API is the
+  // interesting case: put the document back inside /p/ so every later relative
+  // URL still resolves, and record it for troubleshooting.
+  (function watchDrift() {
+    var last = '';
+    try { last = location.href; } catch (e) { last = ''; }
+    setInterval(function () {
+      try {
+        var cur = location.href;
+        if (cur === last) { return; }
+        last = cur;
+        noteUrl('drift', cur);
+        if (direct && proxyPrefix && !insidePrefix(cur)) {
+          var fixed = mapURL(cur);
+          if (insidePrefix(fixed)) {
+            try {
+              history.replaceState(history.state, '', fixed);
+              noteUrl('restore', fixed);
+            } catch (e) {}
+            last = location.href;
+          }
+        }
+      } catch (e) {}
+    }, 200);
+  })();
 
   /* ---------- meta refresh ---------- */
   function armRefresh() {
@@ -303,9 +402,57 @@
     obs.observe(head, { subtree: true, childList: true, characterData: true });
   }
 
+  /* ---------- service worker ----------
+   *
+   * Direct mode gives the page a real origin, but page scripts still build
+   * root-relative URLs that belong to the site ("/s/desktop/.../base.js").
+   * Those leave the /p/ path space and land on the shell instead. The worker in
+   * sw.js maps them back; this only registers it, and reloads once so the very
+   * first visit is controlled too (a worker cannot intercept the requests that
+   * raced its own installation).
+   */
+  function ensureWorker() {
+    if (!direct || !proxyOrigin) { return; }
+    if (!navigator.serviceWorker || !navigator.serviceWorker.register) { return; }
+    var marked = '';
+    try { marked = sessionStorage.getItem('awp.swreload') || ''; } catch (e) { marked = ''; }
+    navigator.serviceWorker.register(proxyOrigin + '/sw.js', { scope: '/' }).then(function () {
+      return navigator.serviceWorker.ready;
+    }).then(function () {
+      postTarget();
+      if (navigator.serviceWorker.controller) {
+        try { sessionStorage.removeItem('awp.swreload'); } catch (e) {}
+        return;
+      }
+      if (marked === proxyPrefix) { return; }
+      try { sessionStorage.setItem('awp.swreload', proxyPrefix); } catch (e) {}
+      try { window.location.reload(); } catch (e) {}
+    }).catch(function () {});
+  }
+
+  /*
+   * postTarget tells the service worker which session this document belongs to.
+   * The worker keeps that per client id, because a site may rewrite its own
+   * document URL down to the bare origin (YouTube does), after which referrer
+   * and client.url no longer carry the /p/ prefix.
+   */
+  function postTarget() {
+    if (!direct || !proxyPrefix || !selfHost) { return; }
+    try {
+      var ctrl = navigator.serviceWorker && navigator.serviceWorker.controller;
+      if (!ctrl) { return; }
+      var parts = proxyPrefix.split('/');
+      var hash = parts[2] || '';
+      if (!hash) { return; }
+      ctrl.postMessage({ type: 'awp-target', hash: hash, host: selfHost });
+    } catch (e) {}
+  }
+
   function start() {
     armRefresh();
     watchTitle();
+    if (direct) { ensureWorker(); }
+    if (direct) { postTarget(); }
     if (direct) { reportUrl(); }
     send({ type: 'ready', title: document.title || '', href: selfUrl });
   }

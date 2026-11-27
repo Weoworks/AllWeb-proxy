@@ -3,18 +3,25 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"html"
 	"net/http"
 	"path"
 	"strings"
 )
 
-//go:embed index.html style.css app.js crypto.js boot.js
+//go:embed index.html style.css app.js crypto.js boot.js sw.js
 var content embed.FS
 
 // BootPath is where the injected iframe bootstrap script is served.
 const BootPath = "/_awp/boot.js"
+
+// SWPath is where the direct-mode service worker is served. It has to sit at the
+// origin root: a worker only controls requests below its own directory, and the
+// whole point is controlling the paths a proxied page escapes to.
+const SWPath = "/sw.js"
 
 func contentType(name string) string {
 	switch path.Ext(name) {
@@ -88,6 +95,25 @@ func ShareError(title, detail string) []byte {
 	return b.Bytes()
 }
 
+// serveScript writes a generated script with a content ETag and no-cache. The
+// bootstrap is bound to the running binary: a copy cached before an upgrade
+// keeps the old behaviour and silently ignores every fix, so revalidation is
+// mandatory while the (tiny) body is still cheaper than a fingerprint in the
+// URL that would have to be threaded through the rewriter.
+func serveScript(w http.ResponseWriter, r *http.Request, data []byte) {
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	h := w.Header()
+	h.Set("Content-Type", "application/javascript; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(data)
+}
+
 // BootHandler serves only the injected bootstrap script. A backend-only
 // deployment still needs it: every proxied document loads it.
 func BootHandler() http.Handler {
@@ -97,9 +123,32 @@ func BootHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		serveScript(w, r, data)
+	})
+}
+
+// SWScript returns the service worker source.
+func SWScript() ([]byte, error) { return content.ReadFile("sw.js") }
+
+// SWHandler serves the service worker. Service-Worker-Allowed widens its scope to
+// the origin root, and no-cache keeps a stale worker from outliving a deploy.
+func SWHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		data, err := SWScript()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Service-Worker-Allowed", "/")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(data)
 	})
 }
@@ -113,10 +162,8 @@ func Handler() http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "public, max-age=300")
 			w.Header().Set("Access-Control-Allow-Origin", "*")
-			_, _ = w.Write(data)
+			serveScript(w, r, data)
 			return
 		}
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")

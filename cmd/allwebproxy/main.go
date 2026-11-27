@@ -65,6 +65,9 @@ func run() error {
 		// Proxied documents reference the bootstrap script, so a backend-only
 		// deployment still has to serve it.
 		mux.Handle(web.BootPath, web.BootHandler())
+		// Direct mode relies on the worker to pull runtime URLs that escape the
+		// /p/ path space back in. Without it YouTube and reCAPTCHA render a shell.
+		mux.Handle(web.SWPath, web.SWHandler())
 	}
 	if certFile != "" {
 		// A self-signed deployment is only usable once the client trusts the

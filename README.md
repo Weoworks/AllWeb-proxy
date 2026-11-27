@@ -52,6 +52,10 @@ localStorage，所以 Google 搜索、YouTube 这类重 JS 站点也能用；也
 | --- | --- |
 | ![控制台](docs/screenshots/console.png) | ![分享模式](docs/screenshots/share-mode.png) |
 
+| 直连模式：经代理播放 YouTube |
+| --- |
+| ![YouTube](docs/screenshots/youtube.png) |
+
 ## 快速开始
 
 ### 本地运行
@@ -326,6 +330,35 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 - 代价是**所有带宽都走服务器**，视频站点尤其明显。只想代理 HTML 时把它关掉
   （`awp.proxyall = "0"`），外站资源就会直连浏览器，省流量但网络受限时媒体加载不出来。
 
+### Service Worker：把跑出代理路径的请求拉回来
+
+还有一类 URL 连 `fetch` hook 都抓不到，因为它们不是脚本拼出来的，而是浏览器自己发起的：
+
+- 页面把文档 URL 改成相对地址（YouTube 的客户端路由会把它写成 `/watch?v=…`）；
+- 页面里残留的根相对 `<script src="/s/player/….js">`、`<link>`、表单 target；
+- 用户点了站点自己的链接、浏览器按原生方式发起的导航与子资源请求。
+
+所以直连模式会注册一个 Service Worker（`/sw.js`，scope `/`）：它在这个 origin 上拦截
+没有落在 `/p/` 里的请求，按「当前会话」把它们映射回 `/p/{hash}/{host}/…` 再转发。会话
+按 `clientId` 记在 Cache API 里（`awp-targets`），所以刷新之后仍然有效。外壳自己的资源
+（`/`、`/app.js`、`/sw.js`、`/api/*`、`/_awp/*`、`/s/{分享令牌}`）在保留名单里，不会被映射。
+
+两个前提：
+
+- Service Worker 只在**安全上下文**里可用：HTTPS（自签证书要先信任）或 `localhost`。
+  用裸 HTTP + 公网 IP 打开时它注册不上，这时运行时 URL 的兜底只剩 `boot.js` 的 hook。
+- `boot.js` 还会 patch Navigation API 的 `updateCurrentEntry` / `navigate`（Chrome 的客户端
+  路由用它改地址，不触发 `pushState`），并每 200ms 检查 `location.href`，一旦发现文档 URL
+  掉出 `/p/` 就 `history.replaceState` 拉回来。
+
+### 重型站点：用「在新标签打开」
+
+直连模式要把被代理页面放进同源 iframe（否则拿不到 cookie 与 storage）。视频站点在这个组合里
+会和外壳抢同一个渲染进程，机器内存紧张时整页会卡住（实测 16GB 的机器跑 YouTube：浏览器进程
+涨到 1.8GB，iframe 内的页面停止响应；同一个代理地址直接开在顶层标签里则完全正常）。
+
+地址栏右边因此有一个「↗ 在新标签打开」（`#newTabBtn`）：用 `target="_blank"` 的链接把当前
+代理地址开到新标签，顶层加载，视频最稳。分享模式、只看一个页面时同样适用。
 ## HLS / m3u8
 
 播放器不能解密，所以播放列表永远明文返回，并按行重写：
@@ -469,10 +502,11 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
 - **HTML 解析是轻量的**：重写基于流式的标签扫描，不做完整 DOM 解析；极端畸形 HTML
   或重度依赖 JS 构建 DOM 的站点可能仍有漏网的绝对 URL。SPA 的 XHR/fetch 依靠注入
   的 `<base href>` 解析到代理地址。
-- **个别站点会把自己的 URL 写出代理路径**：例如 YouTube 播放页会把地址改写成
-  `/watch?v=…`（不带 `/p/{hash}/`），于是 iframe 内部的 document URL 落到外壳的
-  根路径上。内容与播放不受影响，外壳地址栏也不会被这条死链接覆盖；只是**刷新**要用
-  外壳自己的刷新按钮（它按会话里的代理地址重新加载），不要直接按 F5。
+- **站点仍可能把 URL 写出代理路径**：例如 YouTube 播放页会把文档地址改写成
+  `/watch?v=…`（不带 `/p/{hash}/`）。直连模式下 `boot.js` 会 patch Navigation API 并轮询
+  `location.href` 把它拉回来，Service Worker 再把后续请求映射回 `/p/`；但按 F5 重新加载
+  时浏览器请求的是当前文档 URL，所以**刷新请用外壳自己的刷新按钮**（它按会话里的代理地址
+  重新加载），不要直接按 F5。
 - **第三方资源代理很吃带宽**：默认开启，视频站点会把分片流量全部压到服务器上
   （128M 小机器内存没问题，流量要自己盯）；只想要 HTML 就走代理时关掉这个开关。
 - **WebSocket 是裸隧道**：握手与之后的字节双向透传，代理不解析帧、不做压缩协商。
@@ -495,7 +529,7 @@ internal/netguard/    SSRF 防护与安全拨号
 internal/share/       分享链接的签名令牌与撤销名单
 internal/proxy/       代理核心：抓取、重写、信封、静态直连、HLS（hls.go）、WebSocket 隧道（ws.go）
 internal/api/         控制面 API
-web/                  前端（index.html / app.js / crypto.js / boot.js / style.css）
+web/                  前端（index.html / app.js / crypto.js / boot.js / sw.js / style.css）
 test/e2e.js           真实二进制 + 真实前端 crypto 的端到端测试
 scripts/              install-alpine.sh（OpenRC 安装）/ deploy-remote.sh（一键部署）
 docs/screenshots/     界面截图
@@ -533,6 +567,8 @@ WebSocket 升级与双向字节回显、403 透传、重启后会话与 Cookie �
   信封模式；后端用 `--documents` 强制某一种时以前端读到的 `/api/info` 为准。
 - **第三方资源也走代理**（设置里，默认开）：让 CDN、图片、视频分片这些脚本运行时才
   拼出来的地址也经过后端；关掉可省流量，但网络受限时媒体会加载不出来。
+- **在新标签打开**（地址栏右侧 ↗）：把当前代理页面用新标签顶层加载。视频、地图这类
+  重型站点放在同源 iframe 里会与外壳抢渲染进程，顶层打开更稳。
 - **跨域外壳**：用 `?base=` 打开时，外壳会自动把该后端加入列表并提示输入密钥，
   之后所有请求（含预检）都走 CORS。
 
