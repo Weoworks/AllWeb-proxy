@@ -72,6 +72,60 @@ AWP_API_KEY=xxx AWP_STATE_DIR=/var/lib/awp /usr/local/bin/allwebproxy --listen :
 Alpine 只需要 `ca-certificates`（访问 https 上游要用）；二进制本身是静态的，
 `scratch` 镜像里也能跑。
 
+## 部署到服务器（Alpine / OpenRC）
+
+仓库里带了两个脚本，把「交叉编译 → 上传 → 装成服务」串成一条命令：
+
+```bash
+# 在本地（Linux / macOS / WSL，需要 go 与 ssh）
+AWP_PUBLIC_BASE=http://1.2.3.4:18080 sh scripts/deploy-remote.sh root@1.2.3.4 18080
+```
+
+也可以手动分三步：
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o allwebproxy ./cmd/allwebproxy
+ssh root@1.2.3.4 "mkdir -p /opt/allwebproxy/dist"
+scp allwebproxy root@1.2.3.4:/opt/allwebproxy/dist/
+ssh root@1.2.3.4 "AWP_PORT=18080 AWP_PUBLIC_BASE=http://1.2.3.4:18080 sh -s" < scripts/install-alpine.sh
+```
+
+`install-alpine.sh` 会做这些事：装 `ca-certificates` / `tzdata`、建 `awp` 系统用户、
+把二进制放到 `/opt/allwebproxy/allwebproxy`、写 `/etc/init.d/allwebproxy`（OpenRC，
+`command_user=awp`、`GOMEMLIMIT=80MiB`、`GOGC=50`）、`rc-update add default`、启动并
+打一次健康检查，最后把 API key 打印出来（secret 只留在服务器上）。
+
+### 小内存 / NAT 环境
+
+- **NAT 后面必须给 `--public-base`**：分享链接、`entry`、`proxyBase` 都是用它拼出来的，
+  否则会写成内网地址。`install-alpine.sh` 已经把它塞进 init 脚本。
+- **端口被机房拦截就换一个**：有的机房会接管 80/8080/443，返回自己的证书或 307 跳转。
+  换到 18080、28080 之类的高位端口再试。
+- **128M 内存的建议参数**：`--max-sessions 500 --max-document-bytes 2097152
+  --max-asset-bytes 16777216 --persist-interval 60s`（就是脚本里的默认值），实测常驻
+  内存约 6 MB，Go 的虚拟地址空间大但 RSS 很小。
+- **反向代理后面**：让 nginx / Caddy 转发到 `127.0.0.1:18080`，并加
+  `--trust-proxy`，否则生成的链接会带上内网 scheme。
+
+### systemd 主机
+
+非 Alpine 的机器可以照抄同样的参数写一个 unit：
+
+```ini
+[Unit]
+Description=allwebproxy
+After=network.target
+
+[Service]
+User=awp
+Environment=GOMEMLIMIT=80MiB
+ExecStart=/opt/allwebproxy/allwebproxy --listen 0.0.0.0:18080 --state-dir /opt/allwebproxy/state --public-base http://1.2.3.4:18080
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## 一次请求发生了什么
 
 ```
@@ -312,6 +366,8 @@ internal/proxy/       代理核心：抓取、重写、信封、静态直连、W
 internal/api/         控制面 API
 web/                  前端（index.html / app.js / crypto.js / boot.js / style.css）
 test/e2e.js           真实二进制 + 真实前端 crypto 的端到端测试
+scripts/              install-alpine.sh（OpenRC 安装）/ deploy-remote.sh（一键部署）
+docs/screenshots/     界面截图
 ```
 
 ## 测试
