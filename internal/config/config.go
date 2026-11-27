@@ -36,6 +36,9 @@ type Config struct {
 	TrustProxyHeader bool
 	PersistFile      string
 	PersistInterval  time.Duration
+	TLSAuto          bool
+	TLSCert          string
+	TLSKey           string
 
 	GeneratedAPIKey bool
 	GeneratedSecret bool
@@ -106,6 +109,9 @@ func Load(args []string) (*Config, error) {
 		TrustProxyHeader: envBool("AWP_TRUST_PROXY", false),
 		PersistFile:      envStr("AWP_PERSIST_FILE", ""),
 		PersistInterval:  envDur("AWP_PERSIST_INTERVAL", 30*time.Second),
+		TLSAuto:          envBool("AWP_TLS_AUTO", false),
+		TLSCert:          envStr("AWP_TLS_CERT", ""),
+		TLSKey:           envStr("AWP_TLS_KEY", ""),
 	}
 
 	fs := flag.NewFlagSet("allwebproxy", flag.ContinueOnError)
@@ -127,6 +133,9 @@ func Load(args []string) (*Config, error) {
 	fs.BoolVar(&c.TrustProxyHeader, "trust-proxy", c.TrustProxyHeader, "honour X-Forwarded-Proto/Host when building links")
 	fs.StringVar(&c.PersistFile, "persist-file", c.PersistFile, "session state file (default <state-dir>/sessions.json, \"off\" disables)")
 	fs.DurationVar(&c.PersistInterval, "persist-interval", c.PersistInterval, "how often the session state is flushed to disk")
+	fs.BoolVar(&c.TLSAuto, "tls-auto", c.TLSAuto, "serve HTTPS using a self-signed certificate kept in the state dir")
+	fs.StringVar(&c.TLSCert, "tls-cert", c.TLSCert, "PEM certificate file (with --tls-key) to serve HTTPS")
+	fs.StringVar(&c.TLSKey, "tls-key", c.TLSKey, "PEM private key file (with --tls-cert) to serve HTTPS")
 
 	apiKey := fs.String("api-key", envStr("AWP_API_KEY", ""), "shared key required by the frontend (comma separated list for rotation)")
 	secret := fs.String("secret", envStr("AWP_SECRET", ""), "server secret used to derive session hashes and envelope keys")

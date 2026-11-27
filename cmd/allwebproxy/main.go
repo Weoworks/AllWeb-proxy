@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"allwebproxy/internal/config"
 	"allwebproxy/internal/logx"
 	"allwebproxy/internal/proxy"
+	"allwebproxy/internal/secure"
 	"allwebproxy/internal/session"
 	"allwebproxy/internal/share"
 	"allwebproxy/web"
@@ -39,6 +41,11 @@ func run() error {
 	log := logx.New(os.Stdout, cfg.LogLevel)
 	log.Info("starting allwebproxy", "version", config.Version, "listen", cfg.Listen)
 
+	certFile, keyFile, err := setupTLS(cfg, log)
+	if err != nil {
+		return err
+	}
+
 	store := session.NewStore(cfg.SessionTTL, cfg.MaxSessions)
 	if cfg.PersistFile != "" {
 		if n, err := store.LoadFile(cfg.PersistFile); err != nil {
@@ -54,6 +61,26 @@ func run() error {
 	mux := http.NewServeMux()
 	apiSrv.Register(mux)
 	mux.Handle("/p/", p)
+	if certFile != "" {
+		// A self-signed deployment is only usable once the client trusts the
+		// certificate, so hand out the public half over plain HTTP too.
+		mux.HandleFunc("/tls.crt", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			b, err := os.ReadFile(certFile)
+			if err != nil {
+				http.Error(w, "certificate unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-pem-file")
+			w.Header().Set("Content-Disposition", "attachment; filename=allwebproxy.crt")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Write(b)
+		})
+	}
 	mux.Handle("/", web.Handler())
 
 	srv := &http.Server{
@@ -76,13 +103,23 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if certFile != "" {
+			err = srv.ServeTLS(ln, certFile, keyFile)
+		} else {
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
 	}()
 
-	printBanner(cfg, ln.Addr().String())
+	scheme := "http"
+	if certFile != "" {
+		scheme = "https"
+	}
+	printBanner(cfg, ln.Addr().String(), scheme)
 
 	select {
 	case err := <-errCh:
@@ -98,12 +135,62 @@ func run() error {
 	return srv.Shutdown(shutdownCtx)
 }
 
-func printBanner(cfg *config.Config, addr string) {
+// setupTLS resolves the certificate the server should use. Empty strings mean
+// plain HTTP.
+func setupTLS(cfg *config.Config, log *logx.Logger) (string, string, error) {
+	certFile := strings.TrimSpace(cfg.TLSCert)
+	keyFile := strings.TrimSpace(cfg.TLSKey)
+	if (certFile == "") != (keyFile == "") {
+		return "", "", errors.New("tls: --tls-cert and --tls-key must be given together")
+	}
+	if certFile == "" && cfg.TLSAuto {
+		cert, err := secure.EnsureSelfSigned(cfg.StateDir, tlsHosts(cfg))
+		if err != nil {
+			return "", "", err
+		}
+		certFile, keyFile = cert.CertPath, cert.KeyPath
+		log.Info("self-signed certificate ready",
+			"cert", cert.CertPath,
+			"hosts", strings.Join(cert.Hosts, ","),
+			"notAfter", cert.NotAfter.Format(time.RFC3339),
+			"sha256", cert.Fingerprint,
+			"created", cert.Created)
+	}
+	if certFile == "" {
+		return "", "", nil
+	}
+	// Proxy links and share links are absolute: advertising http:// while
+	// serving https:// would break every generated link.
+	if strings.HasPrefix(strings.ToLower(cfg.PublicBase), "http://") {
+		cfg.PublicBase = "https://" + cfg.PublicBase[len("http://"):]
+		log.Warn("public base switched to https because TLS is enabled", "publicBase", cfg.PublicBase)
+	}
+	return certFile, keyFile, nil
+}
+
+// tlsHosts lists the names the self-signed certificate must cover.
+func tlsHosts(cfg *config.Config) []string {
+	var hosts []string
+	if u, err := url.Parse(cfg.PublicBase); err == nil && u.Host != "" {
+		if h := u.Hostname(); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	if h, _, err := net.SplitHostPort(cfg.Listen); err == nil && h != "" && h != "0.0.0.0" && h != "::" {
+		hosts = append(hosts, h)
+	}
+	if hn, err := os.Hostname(); err == nil {
+		hosts = append(hosts, hn)
+	}
+	return hosts
+}
+
+func printBanner(cfg *config.Config, addr string, scheme string) {
 	w := os.Stdout
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  allwebproxy "+config.Version)
 	fmt.Fprintln(w, "  ------------------------------------------")
-	fmt.Fprintf(w, "  listen      : http://%s\n", addr)
+	fmt.Fprintf(w, "  listen      : %s://%s\n", scheme, addr)
 	if cfg.PublicBase != "" {
 		fmt.Fprintf(w, "  public base : %s\n", cfg.PublicBase)
 	}
@@ -115,6 +202,9 @@ func printBanner(cfg *config.Config, addr string) {
 		}
 	}
 	fmt.Fprintf(w, "  state dir   : %s\n", cfg.StateDir)
+	if cfg.TLSCert != "" || cfg.TLSAuto {
+		fmt.Fprintf(w, "  certificate : %s://%s/tls.crt\n", scheme, addr)
+	}
 	fmt.Fprintf(w, "  allow local : %v\n", cfg.AllowPrivate)
 	fmt.Fprintln(w, "  ------------------------------------------")
 	fmt.Fprintln(w, "")

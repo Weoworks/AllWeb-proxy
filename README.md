@@ -28,6 +28,9 @@
 - **SSRF 防护**：默认拒绝私网、回环、链路本地与云元数据地址，且防 DNS rebinding。
 - **分享链接**：给某次访问生成一个带有效期的 `/s/{token}` 链接，任何人打开就能看到
   被分享的那个网站，但只能在该站点及其子域内浏览，无法拿它去代理别的地址。
+- **可选 HTTPS**：`--tls-auto` 用自动生成并复用的自签证书直接提供 HTTPS，也可以用
+  `--tls-cert/--tls-key` 挂自己的证书；`/tls.crt` 可下载证书导入信任库。机房拦截
+  明文 HTTP 时，这一条就能绕过去。
 
 ## 界面预览
 
@@ -99,13 +102,35 @@ ssh root@1.2.3.4 "AWP_PORT=18080 AWP_PUBLIC_BASE=http://1.2.3.4:18080 sh -s" < s
 
 - **NAT 后面必须给 `--public-base`**：分享链接、`entry`、`proxyBase` 都是用它拼出来的，
   否则会写成内网地址。`install-alpine.sh` 已经把它塞进 init 脚本。
-- **端口被机房拦截就换一个**：有的机房会接管 80/8080/443，返回自己的证书或 307 跳转。
-  换到 18080、28080 之类的高位端口再试。
+- **端口被机房拦截就换一个，或者直接上 HTTPS**：有的机房会接管 80/8080/443，返回
+  自己的证书或 307 跳转；更隐蔽的一种是**只拦标准大写方法的明文 HTTP**（`GET`/`POST`
+  完全不响应、程序日志里也查不到，而小写 `get` 或自造方法 `FOO` 却能正常过），这时换
+  端口没用——用 `--tls-auto` 开 HTTPS 即可绕过（实测同一台 NAT 机器：明文 HTTP 被吃掉，
+  HTTPS 一路正常）。
 - **128M 内存的建议参数**：`--max-sessions 500 --max-document-bytes 2097152
   --max-asset-bytes 16777216 --persist-interval 60s`（就是脚本里的默认值），实测常驻
   内存约 6 MB，Go 的虚拟地址空间大但 RSS 很小。
 - **反向代理后面**：让 nginx / Caddy 转发到 `127.0.0.1:18080`，并加
   `--trust-proxy`，否则生成的链接会带上内网 scheme。
+
+### HTTPS（自签证书）
+
+```bash
+# 自签证书：首次启动生成到 state/tls.crt + state/tls.key，重启复用（指纹不变）
+./allwebproxy --listen :18080 --public-base https://1.2.3.4:18080 --tls-auto
+
+# 或者挂自己的证书（Let's Encrypt 等）
+./allwebproxy --listen :443 --public-base https://proxy.example.com \
+  --tls-cert /etc/ssl/fullchain.pem --tls-key /etc/ssl/privkey.pem
+```
+
+- `--tls-auto` 生成的证书覆盖 `--public-base` 的 host、监听地址与主机名，有效期 10 年，
+  `sha256` 指纹会打在启动日志里（`self-signed certificate ready ... sha256=...`）。
+- 自签证书第一次访问会提示「不安全」，点继续即可；想彻底消除警告就下载
+  `https://<host>:<port>/tls.crt` 导入系统/浏览器信任库。
+- 开了 TLS 之后，`--public-base` 写成 `http://` 会被自动纠正成 `https://`（否则分享链接
+  和代理链接都会是错的），日志里会留一条 warn。
+- 用脚本安装时加 `AWP_TLS=auto`，或用 `AWP_TLS_CERT` / `AWP_TLS_KEY` 指定证书对。
 
 ### systemd 主机
 
@@ -274,6 +299,9 @@ CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `
 | `--persist-interval` | `AWP_PERSIST_INTERVAL` | `30s` | 快照间隔（退出时会再 flush 一次） |
 | `--log-level` | `AWP_LOG_LEVEL` | `info` | debug / info / warn / error |
 | `--trust-proxy` | `AWP_TRUST_PROXY` | `false` | 采信 X-Forwarded-Proto/Host 生成链接 |
+| `--tls-auto` | `AWP_TLS_AUTO` | `false` | 用自签证书（state 目录内生成、复用）提供 HTTPS |
+| `--tls-cert` | `AWP_TLS_CERT` | 空 | PEM 证书路径，与 `--tls-key` 一起给出 |
+| `--tls-key` | `AWP_TLS_KEY` | 空 | PEM 私钥路径 |
 | `--user-agent` | `AWP_USER_AGENT` | 内置 | 覆写上游 User-Agent |
 
 启动时会打印 banner，把实际使用的 API key 与 state 目录打出来；没有显式配置时
@@ -284,6 +312,7 @@ CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查（无需密钥） |
+| GET | `/tls.crt` | 下载当前使用的证书（仅在开启 TLS 时存在） |
 | GET | `/api/info` | 版本、限制、会话数（无需密钥） |
 | POST | `/api/session` | `{uid,url,nonce?}` → 创建一次访问，返回 hash / proxyBase / entry |
 | GET | `/api/session/{hash}` | 会话详情 |
