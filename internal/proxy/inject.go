@@ -1,0 +1,84 @@
+package proxy
+
+import (
+	"bytes"
+	"net/http"
+	"strings"
+
+	"allwebproxy/web"
+)
+
+// bootPath is where the injected bootstrap script is served from.
+const bootPath = web.BootPath
+
+// injectDoc inserts two things at the very top of a proxied HTML document:
+//
+//  1. a <base> element pointing at the document's own proxy URL, because the
+//     frontend renders decrypted HTML through iframe[srcDoc], whose base URL
+//     would otherwise be the frontend origin and break every relative URL
+//     (including fetch/XHR issued by scripts);
+//  2. the bootstrap script, which forwards navigation intents to the parent
+//     page instead of letting the sandboxed iframe navigate itself.
+//
+// The snippet is pure ASCII so it stays valid for documents in any charset.
+func (p *Proxy) injectDoc(r *http.Request, body []byte, selfURL string) []byte {
+	snippet := p.injectionSnippet(r, selfURL)
+	lower := bytes.ToLower(body)
+	pos := -1
+	if i := indexOpenTag(lower, "<head"); i >= 0 {
+		pos = i
+	} else if i := indexOpenTag(lower, "<html"); i >= 0 {
+		pos = i
+	}
+	if pos >= 0 {
+		if end := bytes.IndexByte(body[pos:], '>'); end >= 0 {
+			at := pos + end + 1
+			out := make([]byte, 0, len(body)+len(snippet))
+			out = append(out, body[:at]...)
+			out = append(out, snippet...)
+			out = append(out, body[at:]...)
+			return out
+		}
+	}
+	out := make([]byte, 0, len(body)+len(snippet))
+	out = append(out, snippet...)
+	out = append(out, body...)
+	return out
+}
+
+func (p *Proxy) injectionSnippet(r *http.Request, selfURL string) string {
+	boot := strings.TrimSuffix(p.BaseURL(r), "/") + bootPath
+	var b strings.Builder
+	b.WriteString("<base href=\"")
+	b.WriteString(escapeAttrValue(selfURL))
+	b.WriteString("\"><script src=\"")
+	b.WriteString(escapeAttrValue(boot))
+	b.WriteString("\" data-awp-href=\"")
+	b.WriteString(escapeAttrValue(selfURL))
+	// The script is deliberately synchronous: it installs the WebSocket and
+	// history hooks, and page scripts that run at parse time must already see
+	// them. It is one small same-origin request, served from the binary.
+	b.WriteString("\"></script>")
+	return b.String()
+}
+
+// indexOpenTag finds name in lower, requiring a tag boundary after it.
+func indexOpenTag(lower []byte, name string) int {
+	off := 0
+	for {
+		i := bytes.Index(lower[off:], []byte(name))
+		if i < 0 {
+			return -1
+		}
+		at := off + i
+		next := at + len(name)
+		if next >= len(lower) {
+			return at
+		}
+		switch lower[next] {
+		case '>', ' ', '\t', '\n', '\r', '/':
+			return at
+		}
+		off = next
+	}
+}

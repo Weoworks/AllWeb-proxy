@@ -1,0 +1,28 @@
+services:
+  allwebproxy:
+    build: .
+    image: allwebproxy:latest
+    container_name: allwebproxy
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Shared secret the frontend must present. Change it.
+      AWP_API_KEY: "change-me-please"
+      # Server secret used to derive session hashes. Leave empty to let the
+      # server generate one into /data/state/secret.key.
+      AWP_SECRET: ""
+      # Public base URL when running behind another reverse proxy.
+      AWP_PUBLIC_BASE: ""
+      AWP_ALLOW_PRIVATE: "false"
+      AWP_LOG_LEVEL: "info"
+    volumes:
+      - awp-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  awp-data:

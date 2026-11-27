@@ -1,0 +1,125 @@
+// Package web serves the embedded single page frontend.
+package web
+
+import (
+	"bytes"
+	"embed"
+	"html"
+	"net/http"
+	"path"
+	"strings"
+)
+
+//go:embed index.html style.css app.js crypto.js boot.js
+var content embed.FS
+
+// BootPath is where the injected iframe bootstrap script is served.
+const BootPath = "/_awp/boot.js"
+
+func contentType(name string) string {
+	switch path.Ext(name) {
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js":
+		return "application/javascript; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	}
+	return "application/octet-stream"
+}
+
+// BootScript returns the iframe bootstrap script source.
+func BootScript() ([]byte, error) { return content.ReadFile("boot.js") }
+
+// ShareDocument returns the SPA shell with the share grant injected as
+// window.__AWP_SHARE__, so the very first script that runs already knows the
+// link it was opened with.
+func ShareDocument(payload []byte) ([]byte, error) {
+	data, err := content.ReadFile("index.html")
+	if err != nil {
+		return nil, err
+	}
+	marker := []byte("</head>")
+	i := bytes.Index(data, marker)
+	if i < 0 {
+		return data, nil
+	}
+	var b bytes.Buffer
+	b.Grow(len(data) + len(payload) + 64)
+	b.Write(data[:i])
+	b.WriteString("<script>window.__AWP_SHARE__=")
+	b.Write(payload)
+	b.WriteString(`;</script>
+`)
+	b.Write(data[i:])
+	return b.Bytes(), nil
+}
+
+const shareErrorCSS = `html,body{margin:0;height:100%;background:#0b0f16;color:#e6edf6;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:520px;margin:0 auto;height:100%;display:grid;align-content:center;gap:10px;padding:0 24px}
+h1{font-size:20px;margin:0}
+.tag{color:#7f8ea3;font-size:12px;letter-spacing:.12em;text-transform:uppercase}
+p{color:#9fb0c6;margin:0}
+.hint{color:#63748c;font-size:13px}`
+
+// ShareError is the standalone page shown for a broken, expired or revoked
+// share link. It never loads the app shell, so nothing can be proxied from it.
+func ShareError(title, detail string) []byte {
+	var b bytes.Buffer
+	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">`)
+	b.WriteString(`<meta name="viewport" content="width=device-width, initial-scale=1">`)
+	b.WriteString(`<title>AllWebProxy - `)
+	b.WriteString(html.EscapeString(title))
+	b.WriteString(`</title><style>`)
+	b.WriteString(shareErrorCSS)
+	b.WriteString(`</style></head><body><div class="wrap"><div class="tag">AllWebProxy</div><h1>`)
+	b.WriteString(html.EscapeString(title))
+	b.WriteString(`</h1><p>`)
+	b.WriteString(html.EscapeString(detail))
+	b.WriteString(`</p><p class="hint">请联系分享者重新生成一个链接。</p></div></body></html>`)
+	return b.Bytes()
+}
+
+// Handler serves the frontend, falling back to index.html for unknown paths.
+func Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == BootPath {
+			data, err := BootScript()
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			_, _ = w.Write(data)
+			return
+		}
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if name == "" || name == "." {
+			name = "index.html"
+		}
+		data, err := content.ReadFile(name)
+		if err != nil {
+			data, err = content.ReadFile("index.html")
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			name = "index.html"
+		}
+		w.Header().Set("Content-Type", contentType(name))
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+}

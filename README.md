@@ -1,0 +1,350 @@
+# allwebproxy
+
+一个单文件、零依赖的反向代理：把任意网址塞进自己的界面里浏览，被代理的页面文本
+**在服务端用密钥加密后以 JSON 下发**，由前端在浏览器里解密渲染；图片、字体、脚本
+等二进制资源走独立的静态链接。后端是一个 Go 静态二进制，前端是纯原生 JS，两者
+一起用 go:embed 打进同一个可执行文件里。
+
+- 目标环境：Linux（含 **Alpine / musl**，CGO 关闭，静态二进制），也可以直接跑在
+  Windows / macOS 上调试。
+- 依赖：仅 Go 标准库 + 浏览器原生 API。没有构建步骤，没有 npm，没有数据库。
+
+## 特性
+
+- **每次访问一个专属 hash**：hash = HMAC-SHA256(secret, uid + 目标网址 + 随机 nonce)，
+  同一用户访问同一网址每次都会得到不同的入口 URL。
+- **文本加密**：HTML / CSS / JS / JSON / 纯文本等文本类内容由后端用
+  AES-256-GCM 加密后放进 JSON 信封，前端用同一把密钥解密后再渲染。
+- **静态直连**：图片、文件、字体等二进制资源不加密，直接由静态链接流式返回，
+  可以正常使用浏览器缓存与 Range 请求。
+- **跳转可用**：3xx Location、Refresh 头、meta refresh、JS 跳转、跨站跳转都会
+  被重写成代理 URL，浏览器始终只和代理说话。
+- **多后端管理**：前端可以添加/删除多个后端（各自的地址与密钥），随时切换。
+- **会话级 Cookie**：上游 Cookie 存在服务端，按 host 隔离，浏览器拿不到。
+- **WebSocket 可用**：`Upgrade: websocket` 请求被透明隧道化，页面里的
+  `new WebSocket(...)` 由注入的 boot 脚本改写进同一个 hash 路径。
+- **重启不丢会话**：会话表与 Cookie jar 定时快照到 `sessions.json`（原子替换），
+  进程重启后自动恢复，已发出的代理链接继续可用。
+- **SSRF 防护**：默认拒绝私网、回环、链路本地与云元数据地址，且防 DNS rebinding。
+- **分享链接**：给某次访问生成一个带有效期的 `/s/{token}` 链接，任何人打开就能看到
+  被分享的那个网站，但只能在该站点及其子域内浏览，无法拿它去代理别的地址。
+
+## 界面预览
+
+| 首页 | 加解密讲解 |
+| --- | --- |
+| ![首页](docs/screenshots/home.png) | ![加密四步](docs/screenshots/crypto.png) |
+
+| 后端控制台 | 分享模式 |
+| --- | --- |
+| ![控制台](docs/screenshots/console.png) | ![分享模式](docs/screenshots/share-mode.png) |
+
+## 快速开始
+
+### 本地运行
+
+```bash
+go build -o tmp/allwebproxy ./cmd/allwebproxy
+./tmp/allwebproxy --listen :8080 --api-key "my-shared-key" --secret "at-least-16-bytes-secret"
+```
+
+打开 <http://127.0.0.1:8080>，点右上角 **后端** → 编辑当前后端，把 API key 填成
+启动时用的 `my-shared-key`，然后在地址栏输入任意网址。
+
+### Docker
+
+```bash
+docker build -t allwebproxy .
+docker run -d --name awp -p 8080:8080   -e AWP_API_KEY="my-shared-key"   -v awp-data:/data   allwebproxy
+```
+
+或者 `docker compose up -d`。
+
+### 只用编译好的静态二进制（Alpine）
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o allwebproxy ./cmd/allwebproxy
+scp allwebproxy root@server:/usr/local/bin/
+# 在目标机上：
+AWP_API_KEY=xxx AWP_STATE_DIR=/var/lib/awp /usr/local/bin/allwebproxy --listen :8080
+```
+
+Alpine 只需要 `ca-certificates`（访问 https 上游要用）；二进制本身是静态的，
+`scratch` 镜像里也能跑。
+
+## 一次请求发生了什么
+
+```
+浏览器                    前端 (index.html + app.js)              后端 (Go)
+  |  输入 https://example.com   |                                |
+  |---------------------------->| POST /api/session {uid,url}     |
+  |                             |------------------------------->| hash = HMAC(secret, uid|url|nonce)
+  |                             |<-------------------------------| {hash, proxyBase}
+  |                             | GET /p/{hash}/example.com/     |
+  |                             |  X-Awp-Mode: envelope          |
+  |                             |  X-Api-Key: <共享密钥>          |
+  |                             |------------------------------->| 抓上游 + 重写链接
+  |                             |                                | 加密 AES-256-GCM
+  |                             |<-------------------------------| {v,kind,status,ts,nonce,ct}
+  |  解密后注入 iframe(srcdoc)   |                                |
+  |<----------------------------|                                |
+  |  页面里的 <img src=/p/...>  |                                |
+  |------------------------------------------------------------>| 静态直连，不加密
+```
+
+关键点：
+
+1. **hash 是"这次访问"的标识**，不是网址的哈希：它由用户标识 + 网址 + 随机 nonce
+   派生，所以同一个人反复打开同一个网址，链接每次都不同，无法互相猜测或复用。
+2. **代理 URL 自描述**：`/p/{hash}/{host}/{path}?{query}`，host 原样放在路径段里
+   （含端口），后端不需要查表就能还原上游地址；hash 只用来定位会话（Cookie、
+   scheme 记忆、TTL）。
+3. **密钥不下发**：信封密钥是 HKDF(apiKey, salt=hash)，前端自己用同一把 apiKey
+   推出来，服务端从不把密钥发给浏览器。iframe 里的页面（不可信站点）也拿不到
+   密钥 —— 表单提交由父页面代发。
+4. **重写**：HTML 里的 href/src/srcset/style/@import、CSS 里的 url()、表单 action、
+   meta refresh、3xx Location 全部改写成代理 URL；`<base>` 和 CSP meta 会被删掉
+   （否则会打断代理），并注入一个 `<base href>` 指向自身代理地址，让相对路径
+   请求也走代理。
+
+## 加密细节
+
+| 项目 | 取值 |
+| --- | --- |
+| 会话 hash | `b64url(HMAC-SHA256(secret, "awp/v1/hash" + 0x00 + uid + 0x00 + url + 0x00 + nonce)[:16])`，22 字符 |
+| 信封密钥 | `HKDF-SHA256(ikm=apiKey, salt=hash, info="awp/v1/envelope", 32 bytes)` |
+| 内容加密 | AES-256-GCM，随机 12 字节 nonce，密文尾部带 16 字节 tag |
+| AAD | `awp/v1|{hash}|{kind}|{status}|{ts}`，把密文绑定到这次响应的上下文 |
+| 传输编码 | JSON 信封，nonce / 密文都是 base64url（无填充） |
+
+信封结构：
+
+```json
+{
+  "v": 1, "ok": true, "hash": "…", "kind": "html", "status": 200,
+  "url": "https://example.com/", "ts": 1700000000,
+  "headers": { "content-type": "text/html; charset=utf-8" },
+  "nonce": "…", "ct": "…", "size": 12345
+}
+```
+
+### 四个步骤，逐层拆开
+
+**① 会话 hash —— 这次访问的名字**
+
+```
+hash = b64url( HMAC-SHA256( secret,
+           "awp/v1/hash" ‖ 0x00 ‖ uid ‖ 0x00 ‖ url ‖ 0x00 ‖ nonce )[:16] )
+```
+
+- `secret` 只存在于后端（`state/secret.key` 或 `--secret`），永不出网。
+- `uid` 是浏览器首次打开时随机生成、存在 localStorage 的用户标识。
+- `nonce` 每次请求都重新随机，所以同一 uid + 同一网址 → 不同 hash。这让链接
+  既不可预测也不可复用，会话过期即失效。
+- 输出截断到 16 字节再 base64url，得到 22 个字符，直接做路径段：
+  `/p/{hash}/{host}/{path}`。
+
+**② 信封密钥 —— 从共享密钥派生出来的对称密钥**
+
+```
+k = HKDF-SHA256(ikm = apiKey, salt = hash, info = "awp/v1/envelope", L = 32)
+```
+
+- `apiKey` 是前后端共享的那把密钥（`--api-key`），只用于**认证**与**派生**，
+  从不参与内容加密。
+- salt 用 hash，意味着每个会话、每次访问的密钥都不同：即使同一份明文，密文也
+  完全不同；一个会话的密钥泄露不会影响其他会话。
+- 前端用同一套算法在本地算（`web/crypto.js` 里的 `deriveEnvelopeKey`），后端
+  在内存里算，两边都不需要把 k 传出去。
+
+**③ 内容加密 —— AES-256-GCM + AAD**
+
+```
+ct = AES-256-GCM(key = k, nonce = random 12B, plaintext = 文档字节,
+                 aad = "awp/v1|{hash}|{kind}|{status}|{ts}")
+```
+
+- GCM 同时提供机密性与完整性：密文尾部 16 字节 tag，改一个 bit 就解不开。
+- AAD 把 hash、内容类型、HTTP 状态码、时间戳绑进认证范围：攻击者不能把 A 会话的
+  密文塞进 B 会话，也不能把 `kind: html` 换成 `kind: json` 骗过前端。
+- nonce 每个响应随机，绝不复用（GCM 复用 nonce 会直接崩掉安全性）。
+
+**④ 前端解密 —— 纯 JS，不依赖 WebCrypto**
+
+```js
+var k    = AWP.deriveEnvelopeKey(apiKey, env.hash);
+var aad  = AWP.aadString(env.v, env.hash, env.kind, env.status, env.ts);
+var html = AWP.gcmDecrypt(k, b64uDecode(env.nonce), b64uDecode(env.ct), aad);
+frame.srcdoc = html;     // 解密后的文档才进入 iframe
+```
+
+- 为什么不用 `crypto.subtle`：它只在 secure context（https 或 localhost）可用，
+  而这个项目经常跑在 http 内网地址上。所以 `web/crypto.js` 用纯 JS 实现了
+  SHA-256 / HMAC / HKDF / AES-GCM（约 15 KB，无依赖），并通过
+  `internal/secure/xcheck_test.go` 与 Go 标准库做跨语言一致性校验。
+- 密钥只活在前端内存（`state.keyCache`），页面刷新即丢；它不会写进
+  localStorage，也不会进入 iframe —— 表单提交是 iframe 把字段交给父页代发的。
+
+**为什么子资源不加密？** 图片/字体/媒体动辄几 MB，逐块加密会让浏览器失去缓存、
+Range、流式解码的能力；它们本来就只是字节，不含用户输入的内容。文本类（HTML /
+CSS / JS / JSON / 纯文本）才走信封。需要更严格时可以后续加 `--encrypt-assets`。
+
+跳转、二进制、超限的响应也是信封，但带 `kind` 与 `target` / `redirect` 字段而
+没有密文：
+
+- `kind: "redirect"` + `redirect`：代理 URL，前端自己跟随（浏览器不会看到 3xx）。
+- `kind: "png"` 之类 + `target`：静态链接，前端给出提示页或直接让 iframe 加载。
+- `size: -1`：文档超过 `--max-document-bytes`，同样退化成静态链接。
+
+## 配置
+
+命令行 flag 与 `AWP_*` 环境变量一一对应：
+
+| flag | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--listen` | `AWP_LISTEN` | `:8080` | 监听地址 |
+| `--public-base` | `AWP_PUBLIC_BASE` | 空 | 对外基础 URL，放在别的反代后面时必填 |
+| `--api-key` | `AWP_API_KEY` | 自动生成 | 前端要出示的共享密钥，逗号分隔可配多把（轮换） |
+| `--secret` | `AWP_SECRET` | 自动生成 | 派生会话 hash 的服务端密钥，至少 16 字节 |
+| `--allow-private` | `AWP_ALLOW_PRIVATE` | `false` | 允许代理私网/回环地址（关掉 SSRF 防护，仅调试用） |
+| `--strict-hosts` | `AWP_STRICT_HOSTS` | `false` | 只允许会话里已经出现过的 host（默认允许任意公网 host） |
+| `--session-ttl` | `AWP_SESSION_TTL` | `12h` | 会话闲置过期时间 |
+| `--max-sessions` | `AWP_MAX_SESSIONS` | `5000` | 同时存在的会话上限（LRU 淘汰） |
+| `--upstream-timeout` | `AWP_UPSTREAM_TIMEOUT` | `30s` | 单次上游请求超时 |
+| `--max-document-bytes` | `AWP_MAX_DOCUMENT_MB` | `12MB` | 走加密通道的文档上限 |
+| `--max-asset-bytes` | `AWP_MAX_ASSET_MB` | `256MB` | 单个静态资源上限 |
+| `--raw-documents` | `AWP_RAW_DOCUMENTS` | `true` | 不带信封头请求 HTML 时是否返回明文（方便 curl 调试，生产可关） |
+| `--cors-origin` | `AWP_CORS_ORIGIN` | `*` | /api 与 /p 的 CORS 头 |
+| `--state-dir` | `AWP_STATE_DIR` | `state` | 自动生成的 secret / api key 存放目录 |
+| `--persist-file` | `AWP_PERSIST_FILE` | `<state-dir>/sessions.json` | 会话快照文件；`off` 关闭持久化 |
+| `--persist-interval` | `AWP_PERSIST_INTERVAL` | `30s` | 快照间隔（退出时会再 flush 一次） |
+| `--log-level` | `AWP_LOG_LEVEL` | `info` | debug / info / warn / error |
+| `--trust-proxy` | `AWP_TRUST_PROXY` | `false` | 采信 X-Forwarded-Proto/Host 生成链接 |
+| `--user-agent` | `AWP_USER_AGENT` | 内置 | 覆写上游 User-Agent |
+
+启动时会打印 banner，把实际使用的 API key 与 state 目录打出来；没有显式配置时
+密钥会生成到 `state/api.key` 与 `state/secret.key`。
+
+## HTTP API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查（无需密钥） |
+| GET | `/api/info` | 版本、限制、会话数（无需密钥） |
+| POST | `/api/session` | `{uid,url,nonce?}` → 创建一次访问，返回 hash / proxyBase / entry |
+| GET | `/api/session/{hash}` | 会话详情 |
+| DELETE | `/api/session/{hash}` | 结束会话 |
+| GET | `/api/sessions` | 当前 uid 的会话列表 |
+| POST | `/api/verify` | 校验密钥是否正确 |
+| ANY | `/p/{hash}/{host}/{path}` | 代理入口；带 `X-Awp-Mode: envelope` 时返回加密信封 |
+| GET | `/p/{hash}/{host}/{path}` + `Upgrade: websocket` | WebSocket 隧道（不需要 API key，hash 本身即凭证） |
+| POST | `/api/share` | `{uid,url,ttl?}` → 生成分享链接，返回 `link` / `token` / `entry` |
+| GET | `/api/share/{token}` | 解析分享链接（公开，无需密钥） |
+| DELETE | `/api/share/{token}` | 撤销分享链接，立即失效 |
+| GET | `/s/{token}` | 分享页面：访客打开的就是它 |
+
+密钥的传递方式（任选其一）：`X-Api-Key` 头、`Authorization: Bearer …`、
+`X-Awp-Key` 头、`?key=` 查询参数。
+
+分享链接的访客不需要、也拿不到 API key：他们用链接里自带的另一把随机密钥
+（`X-Awp-Share` 头）解密，两把密钥互不通用。
+
+## 分享链接
+
+想给朋友看某个网站，又不想把 API key 交出去时，用分享链接：
+
+```
+POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
+  ->  {"link":"http://host:8080/s/eyJ2Ijox...","token":"eyJ2Ijox...",
+       "entry":".../p/{hash}/example.com/","expiresAt":"2026-11-28T15:29:12Z",
+       "share":{"secret":"...","host":"example.com"}}
+```
+
+`ttl` 单位是秒，默认 24 小时，范围 1 分钟到 30 天。打开 `link` 的访客看到的是同一个
+前端，只是顶部多一条「只可访问 example.com 及其子域 · 有效期至 …」的横幅。
+
+- **无状态令牌**：token = base64url(授权 JSON) + "." + base64url(HMAC-SHA256 前 16 字节)，
+  服务端不存表，重启不丢；同一 token 永远映射到同一个 hash。
+- **范围锁死**：hash 对应的会话带 `shareHost`，`/p/` 路径下只放行该 host 及其子域，
+  其他一律 `403 share link only allows <host> and its subdomains`。前端地址栏也会先
+  本地拦截一次，不会把请求发出去。
+- **独立密钥**：分享会话的信封密钥由链接里的随机 `k`（32 字节）派生，访客的每一次
+  请求都要带 `X-Awp-Share`，服务端常量时间比对。访客拿不到、也不需要后端 API key，
+  也进不了管理/控制台接口。
+- **可撤销**：`DELETE /api/share/{token}` 把 id 写进 `state/shares-revoked.json`
+  并删掉会话，链接立即变成 `410 Gone`，重启后依然有效。
+- **过期**：`exp` 写在签名里，过期后 `/s/` 与 `/api/share/` 都返回 410 并提示
+  「链接已过期，请联系分享者重新生成」。
+- **代价**：因为严格按 host 限定，被分享页面如果引用第三方 CDN 的 JS/CSS/图片，
+  这些子资源会被 403 拦掉，页面可能缺样式。这是「不可反代其他链接」的直接结果。
+
+## 安全模型与已知限制
+
+- **密钥是唯一门槛**：拿到 API key 的人可以代理任意公网地址。请只分享给可信用户，
+  必要时用逗号分隔配置多把并轮换。
+- **iframe 沙箱**：默认 `sandbox="allow-scripts allow-forms …"`（不含
+  `allow-same-origin`），被代理页面处于不透明源，读不到父页面的 localStorage
+  和密钥。设置里的"同源模式"会加 `allow-same-origin`，兼容性更好但风险明显更高。
+- **不注入上游 Cookie**：上游 Cookie 存在服务端 jar 里，按 host 隔离；不同用户的
+  会话互不可见，但同一会话内共享（等同于一个浏览器）。
+- **HTML 解析是轻量的**：重写基于流式的标签扫描，不做完整 DOM 解析；极端畸形 HTML
+  或重度依赖 JS 构建 DOM 的站点可能仍有漏网的绝对 URL。SPA 的 XHR/fetch 依靠注入
+  的 `<base href>` 解析到代理地址。
+- **WebSocket 是裸隧道**：握手与之后的字节双向透传，代理不解析帧、不做压缩协商。
+  Origin 会被改写成上游地址，Cookie 从服务端 jar 取。页面里的 `new WebSocket()`
+  依赖注入的 boot 脚本改写，所以在 boot 执行**之前**就建立的连接会直连失败。
+- **分享链接把 host 范围交给持有者**：链接本身就是凭证，任何拿到它的人都能在
+  有效期内浏览那个站点及其子域；链接里不含 API key，也不含别的会话。到期或撤销即失效。
+- **持久化文件是明文的**：`sessions.json` 里含会话 Cookie 与上游地址，权限 0600，
+  但仍应放在只有服务账号可读的目录（`/data` 卷）。不需要时用
+  `--persist-file off` 关掉，重启即清空。
+
+## 目录结构
+
+```
+cmd/allwebproxy/      main：装配、信号、请求日志
+internal/config/      flag / env 解析与密钥生成
+internal/secure/      HMAC、HKDF、AES-GCM 信封封装（含跨语言测试）
+internal/session/     会话表 + 服务端 Cookie jar + 磁盘快照（persist.go）
+internal/netguard/    SSRF 防护与安全拨号
+internal/share/       分享链接的签名令牌与撤销名单
+internal/proxy/       代理核心：抓取、重写、信封、静态直连、WebSocket 隧道（ws.go）
+internal/api/         控制面 API
+web/                  前端（index.html / app.js / crypto.js / boot.js / style.css）
+test/e2e.js           真实二进制 + 真实前端 crypto 的端到端测试
+```
+
+## 测试
+
+```bash
+go test ./...          # 单元测试 + 跨语言加密一致性（需要 node，缺失则跳过）
+node test/e2e.js ./tmp/allwebproxy   # 端到端：起假上游 + 起真进程，跑完整流程
+```
+
+`test/e2e.js`（47 项）覆盖：建会话鉴权、hash 每次不同、信封解密、链接/图片/CSS
+重写、静态资源直连、3xx 跟随、跨站跳转、表单提交、服务端 Cookie 回放、meta
+refresh、无 head 标签注入、错密钥/错 uid 拒绝、file:// 拒绝、API key 不泄漏到上游、
+WebSocket 升级与双向字节回显、403 透传、重启后会话与 Cookie 仍在、分享链接的
+生成/解密/跨站拒绝/撤销。
+
+## 前端功能
+
+- **首页**：没有打开任何网址时，地址栏会从顶栏移到页面正中——项目名在上、输入框
+  在下，背后是缓慢漂移的极光渐变加网格动效（纯 CSS，prefers-reduced-motion 下
+  自动静止）；往下滚是能力介绍、三步上手和「加解密是怎么做的」四步图解。点左上角
+  logo 随时回到这个首页。
+- **后端控制台**（顶栏「控制台」）：前端带密钥直接调后端 API，把状态码、耗时、
+  字节数和 JSON 原样渲染出来；预设了健康检查、后端信息、会话列表、校验密钥、
+  新建会话，也能自己填 method / path / body 发任意请求。
+- **抓取预览**：输入网址 → 建会话 → 信封模式取回 → 本地解密 → 显示 kind、
+  密文/明文字节数、解密耗时与前 1200 个字符。等于把整条加密链路跑一遍给你看。
+- **分享**（顶栏「分享」）：选有效期（1 小时到 30 天）生成 `/s/{token}` 链接，可一键
+  复制、打开、撤销。分享模式下的界面会隐藏后端管理、控制台与分享按钮，地址栏只接受
+  该站点及其子域的地址。
+
+## 路线图
+
+- SSE / EventSource 的代理与重连
+- 按 host 的访问白名单 / 黑名单
+- 前端流量统计（每会话字节数、命中率）
+- 可选的静态资源加密（`--encrypt-assets`）

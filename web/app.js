@@ -1,0 +1,1240 @@
+/*
+ * web/app.js - the frontend shell.
+ *
+ * Responsibilities:
+ *   - keep a list of backends (base URL + shared key) in localStorage
+ *   - ask the backend to mint a session hash for (uid, url)
+ *   - fetch documents in envelope mode, decrypt them here, render in an iframe
+ *   - follow redirects and form submissions reported by the injected bootstrap
+ */
+(function () {
+  'use strict';
+
+  var LS = {
+    backends: 'awp.backends',
+    active: 'awp.active',
+    uid: 'awp.uid',
+    trusted: 'awp.trusted',
+    verbose: 'awp.verbose'
+  };
+
+  var state = {
+    backends: [],
+    activeId: '',
+    uid: '',
+    trusted: false,
+    verbose: false,
+    session: null,
+    history: [],
+    hIndex: -1,
+    current: null,
+    schemes: {},
+    logs: [],
+    keyCache: {},
+    share: null,
+    sharePending: false,
+    shareLast: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  var el = {};
+  function grab() {
+    ['verLabel', 'backendSelect', 'manageBtn', 'settingsBtn', 'logBtn', 'backBtn', 'fwdBtn',
+      'reloadBtn', 'urlInput', 'goBtn', 'statusDot', 'statusText', 'modeBadge', 'hashBadge',
+      'welcome', 'welcomeWarn', 'frame', 'logPanel', 'logBody', 'clearLogBtn', 'closeLogBtn',
+      'manageModal', 'backendList', 'addBackendForm', 'useThisOriginBtn', 'settingsModal',
+      'uidInput', 'trustedToggle', 'verboseToggle', 'saveSettingsBtn',
+      'heroForm', 'heroInput', 'heroGoBtn', 'heroConsoleBtn', 'heroCryptoBtn',
+      'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
+      'consoleBtn', 'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
+      'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
+      'shareBannerText', 'shareBtn', 'shareModal', 'shareTarget', 'shareTtl',
+      'shareCreateBtn', 'shareResult', 'shareMeta', 'shareLink', 'shareCopyBtn',
+      'shareOpenBtn', 'shareRevokeBtn'].forEach(function (id) {
+        el[id] = $(id);
+      });
+  }
+
+  /* ---------- storage ---------- */
+
+  function readJSON(key, fallback) {
+    try {
+      var raw = localStorage.getItem(key);
+      if (!raw) { return fallback; }
+      return JSON.parse(raw);
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function writeJSON(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  }
+
+  function randomId() {
+    var bytes = new Uint8Array(9);
+    if (window.crypto && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256); }
+    }
+    return AWP.b64uEncode(bytes);
+  }
+
+  function loadState() {
+    state.backends = readJSON(LS.backends, []);
+    if (!Array.isArray(state.backends)) { state.backends = []; }
+    state.activeId = localStorage.getItem(LS.active) || '';
+    state.uid = localStorage.getItem(LS.uid) || '';
+    if (!state.uid) {
+      state.uid = 'u_' + randomId();
+      localStorage.setItem(LS.uid, state.uid);
+    }
+    state.trusted = localStorage.getItem(LS.trusted) === '1';
+    state.verbose = localStorage.getItem(LS.verbose) === '1';
+
+    if (!state.backends.length) {
+      state.backends.push({
+        id: randomId(),
+        name: location.host || '本机',
+        base: location.origin,
+        key: ''
+      });
+      writeJSON(LS.backends, state.backends);
+    }
+    if (!state.activeId || !findBackend(state.activeId)) {
+      state.activeId = state.backends[0].id;
+      localStorage.setItem(LS.active, state.activeId);
+    }
+  }
+
+  function findBackend(id) {
+    for (var i = 0; i < state.backends.length; i++) {
+      if (state.backends[i].id === id) { return state.backends[i]; }
+    }
+    return null;
+  }
+
+  function activeBackend() {
+    return findBackend(state.activeId) || state.backends[0] || null;
+  }
+
+  function saveBackends() { writeJSON(LS.backends, state.backends); }
+
+  /* ---------- ui helpers ---------- */
+
+  function log(kind, msg) {
+    var line = { t: Date.now(), kind: kind, msg: msg };
+    state.logs.push(line);
+    if (state.logs.length > 400) { state.logs.shift(); }
+    if (!state.verbose && kind === 'debug') { return; }
+    appendLogLine(line);
+  }
+
+  function appendLogLine(line) {
+    if (!el.logBody) { return; }
+    var div = document.createElement('div');
+    var d = new Date(line.t);
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    div.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
+      '  ' + line.msg;
+    if (line.kind === 'err') { div.className = 'l-err'; }
+    else if (line.kind === 'ok') { div.className = 'l-ok'; }
+    else if (line.kind === 'warn') { div.className = 'l-warn'; }
+    el.logBody.appendChild(div);
+    while (el.logBody.childNodes.length > 400) { el.logBody.removeChild(el.logBody.firstChild); }
+    el.logBody.scrollTop = el.logBody.scrollHeight;
+  }
+
+  function setStatus(text, kind) {
+    el.statusText.textContent = text;
+    el.statusDot.className = 'dot' + (kind ? ' ' + kind : '');
+  }
+
+  function setBadges(hash, mode) {
+    el.hashBadge.textContent = hash ? ('#' + hash) : '';
+    el.modeBadge.textContent = mode || '';
+    el.modeBadge.className = 'badge' + (mode && mode.indexOf('同源') === 0 ? ' warn' : '');
+  }
+
+  // Home mode: the address bar leaves the chrome and sits in the middle of the
+  // page, so the landing screen is one centred field instead of a toolbar.
+  function setHomeMode(on) {
+    document.body.classList.toggle('is-home', !!on);
+  }
+
+  function showWelcome(warn) {
+    // A share visitor has nothing to set up: the link already picked the site.
+    if (state.share || state.sharePending) {
+      if (warn) { setStatus(warn, 'err'); }
+      return;
+    }
+    el.welcome.classList.remove('hidden');
+    el.frame.classList.add('hidden');
+    setHomeMode(true);
+    if (el.heroInput && el.urlInput && el.urlInput.value) {
+      el.heroInput.value = el.urlInput.value;
+    }
+    if (warn) {
+      el.welcomeWarn.textContent = warn;
+      el.welcomeWarn.classList.remove('hidden');
+    } else {
+      el.welcomeWarn.classList.add('hidden');
+    }
+  }
+
+  function hideWelcome() {
+    el.welcome.classList.add('hidden');
+    el.frame.classList.remove('hidden');
+    setHomeMode(false);
+  }
+
+  function openModal(id) {
+    var m = $(id);
+    if (m) { m.classList.remove('hidden'); }
+  }
+
+  function closeModal(id) {
+    var m = $(id);
+    if (m) { m.classList.add('hidden'); }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function trimBase(base) {
+    return String(base || '').replace(/\/+$/, '');
+  }
+
+  function humanSize(n) {
+    if (n == null) { return ''; }
+    if (n < 1024) { return n + ' B'; }
+    if (n < 1024 * 1024) { return (n / 1024).toFixed(1) + ' KB'; }
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+
+  /* ---------- api ---------- */
+
+  function apiFetch(be, method, path, body) {
+    var url = trimBase(be.base) + path;
+    // A share visitor never holds the backend key, so we never send one.
+    var headers = state.share ? {} : { 'X-Api-Key': be.key || '' };
+    var init = { method: method, headers: headers, credentials: 'omit', cache: 'no-store' };
+    if (body !== undefined && body !== null) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    return fetch(url, init).then(function (res) {
+      return res.text().then(function (text) {
+        var json = null;
+        try { json = JSON.parse(text); } catch (e) { json = null; }
+        if (!json) {
+          throw new Error('后端返回了非 JSON 响应 (HTTP ' + res.status + ')');
+        }
+        if (!json.ok) {
+          throw new Error(json.error || ('HTTP ' + res.status));
+        }
+        return json;
+      });
+    });
+  }
+
+  /* ---------- crypto ---------- */
+
+  // credentialOf is the secret the envelope is derived from: the backend key
+  // normally, the per-link secret for a share visitor.
+  function credentialOf(be) {
+    if (state.share) { return state.share.secret; }
+    return (be && be.key) || '';
+  }
+
+  function envelopeKey(apiKey, hash) {
+    var cacheKey = apiKey + '\u0000' + hash;
+    if (!state.keyCache[cacheKey]) {
+      state.keyCache[cacheKey] = AWP.deriveEnvelopeKey(apiKey, hash);
+    }
+    return state.keyCache[cacheKey];
+  }
+
+  function decodeText(bytes, contentType) {
+    var charset = 'utf-8';
+    var m = /charset\s*=\s*"?([\w-]+)"?/i.exec(contentType || '');
+    if (m) { charset = m[1]; }
+    try {
+      return new TextDecoder(charset, { fatal: false }).decode(bytes);
+    } catch (e) {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    }
+  }
+
+  /* ---------- rendering ---------- */
+
+  function sandboxAttr() {
+    if (state.trusted) {
+      return 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads allow-top-navigation-by-user-activation';
+    }
+    return 'allow-scripts allow-forms allow-popups allow-modals allow-popups-to-escape-sandbox';
+  }
+
+  function applySandbox() {
+    el.frame.setAttribute('sandbox', sandboxAttr());
+  }
+
+  function renderEnvelope(env, proxyUrl, opts) {
+    opts = opts || {};
+    var be = activeBackend();
+    if (!be) { throw new Error('没有可用的后端'); }
+    if (!state.session || state.session.hash !== env.hash) {
+      state.session = { hash: env.hash, proxyBase: trimBase(be.base) + '/p/' + env.hash + '/' };
+    }
+
+    if (!env.ct) {
+      var target = env.target || '';
+      setStatus('二进制内容：' + (env.headers && env.headers['content-type'] || env.kind), 'ok');
+      log('warn', '非文本内容 (' + env.kind + ')，静态链接 ' + target);
+      showBinaryNotice(env, target);
+      return;
+    }
+
+    var t0 = performance.now();
+    var key = envelopeKey(credentialOf(be), env.hash);
+    var aad = AWP.aadString(env.v, env.hash, env.kind, env.status, env.ts);
+    var plain;
+    try {
+      plain = AWP.gcmDecrypt(key, AWP.b64uDecode(env.nonce), AWP.b64uDecode(env.ct), aad);
+    } catch (e) {
+      throw new Error('解密失败：' + e.message + '（密钥不匹配？）');
+    }
+    var ms = Math.round(performance.now() - t0);
+    var ctype = (env.headers && env.headers['content-type']) || '';
+    var text = decodeText(plain, ctype);
+
+    var title = '';
+    if (env.kind === 'html') {
+      hideWelcome();
+      el.frame.srcdoc = text;
+      var m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text);
+      if (m) { title = m[1].trim(); }
+    } else {
+      hideWelcome();
+      el.frame.srcdoc = textDocument(env.kind, text);
+      title = env.kind + ' · ' + (env.url || '');
+    }
+
+    state.current = {
+      proxyUrl: proxyUrl,
+      upstream: env.url || '',
+      kind: env.kind,
+      hash: env.hash
+    };
+    if (env.url) { rememberScheme(env.url); }
+
+    el.urlInput.value = env.url || '';
+    setBadges(env.hash, state.trusted ? '同源模式' : '沙箱模式');
+    setStatus(env.kind + ' · ' + humanSize(env.size) + ' · 解密 ' + ms + 'ms', 'ok');
+    log('ok', '解密 ' + env.kind + ' ' + humanSize(env.size) + ' in ' + ms + 'ms  ' + (env.url || ''));
+
+    if (opts.push) { pushHistory(proxyUrl, env.url || '', env.hash); }
+    if (title) { document.title = title + ' - AllWebProxy'; }
+    updateNavButtons();
+  }
+
+  function textDocument(kind, text) {
+    var style = 'html,body{margin:0;background:#0e1116;color:#e6edf6;}' +
+      'pre{margin:0;padding:16px;font:12.5px/1.6 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;}';
+    return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' + style +
+      '</style></head><body><pre>' + escapeHtml(text) + '</pre></body></html>';
+  }
+
+  function showBinaryNotice(env, target) {
+    hideWelcome();
+    var body = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' +
+      '<div style="font:14px sans-serif;padding:24px;color:#e6edf6;background:#0e1116">' +
+      '<h3>这是一个非文本资源</h3><p>类型：' + escapeHtml(env.headers && env.headers['content-type'] || env.kind) + '</p>' +
+      '<p><a style="color:#4f7cff" href="' + escapeHtml(target) + '" target="_blank" rel="noreferrer">在新标签页打开静态链接</a></p>' +
+      '</body></html>';
+    el.frame.srcdoc = body;
+  }
+
+  function rememberScheme(upstream) {
+    try {
+      var u = new URL(upstream);
+      state.schemes[u.host] = u.protocol.replace(':', '');
+    } catch (e) {}
+  }
+
+  /* ---------- navigation ---------- */
+
+  function pushHistory(proxyUrl, upstream, hash) {
+    if (state.hIndex < state.history.length - 1) {
+      state.history = state.history.slice(0, state.hIndex + 1);
+    }
+    state.history.push({ proxyUrl: proxyUrl, upstream: upstream, hash: hash });
+    state.hIndex = state.history.length - 1;
+  }
+
+  function updateNavButtons() {
+    el.backBtn.disabled = state.hIndex <= 0;
+    el.fwdBtn.disabled = state.hIndex >= state.history.length - 1;
+  }
+
+  function isProxyUrl(url) {
+    var be = activeBackend();
+    if (!be || !state.session) { return false; }
+    var prefix = trimBase(be.base) + '/p/' + state.session.hash + '/';
+    return String(url).indexOf(prefix) === 0;
+  }
+
+  function proxyToUpstream(url) {
+    try {
+      var u = new URL(url);
+      var parts = u.pathname.split('/');
+      // ['', 'p', hash, host, ...rest]
+      if (parts.length < 4 || parts[1] !== 'p') { return url; }
+      var host = parts[3];
+      var rest = parts.slice(4).join('/');
+      var scheme = state.schemes[host] || 'https';
+      return scheme + '://' + host + '/' + rest + (u.search || '') + (u.hash || '');
+    } catch (e) {
+      return url;
+    }
+  }
+
+  // envelopeRequest performs one envelope round trip and returns the parsed JSON.
+  // The API key never leaves the top-level app: the iframe only reports intents.
+  function envelopeRequest(be, url, init) {
+    init = init || {};
+    var headers = {};
+    var src = init.headers || {};
+    for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k)) { headers[k] = src[k]; } }
+    headers['X-Awp-Mode'] = 'envelope';
+    headers['X-Awp-Uid'] = state.uid;
+    if (state.share) {
+      headers['X-Awp-Share'] = state.share.secret;
+    } else {
+      headers['X-Api-Key'] = be.key;
+    }
+
+    return fetch(url, {
+      method: init.method || 'GET',
+      body: init.body,
+      headers: headers,
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'follow'
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var env = null;
+        try { env = JSON.parse(text); } catch (e) { env = null; }
+        if (!env) {
+          throw new Error('后端返回了非 JSON 响应 (HTTP ' + res.status + ')：' + text.slice(0, 160));
+        }
+        if (!env.ok) {
+          throw new Error(env.error || ('HTTP ' + res.status));
+        }
+        return env;
+      });
+    });
+  }
+
+  function handleEnvelope(env, proxyUrl, opts, depth) {
+    opts = opts || {};
+    depth = depth || 0;
+    if (env.kind === 'redirect') {
+      log('debug', '跳转 → ' + env.target);
+      if (!env.redirect) { return Promise.reject(new Error('跳转缺少目标')); }
+      return loadProxyUrl(env.redirect, { push: opts.push, depth: depth + 1 });
+    }
+    renderEnvelope(env, proxyUrl, opts);
+    return Promise.resolve(env);
+  }
+
+  function loadProxyUrl(proxyUrl, opts) {
+    opts = opts || {};
+    var be = activeBackend();
+    if (!be) { return Promise.reject(new Error('没有可用的后端')); }
+    var depth = opts.depth || 0;
+    if (depth > 12) { return Promise.reject(new Error('跳转次数过多，已中止')); }
+    setStatus('加载中…', 'busy');
+
+    return envelopeRequest(be, proxyUrl).then(function (env) {
+      return handleEnvelope(env, proxyUrl, opts, depth);
+    });
+  }
+
+  // submitForm replays a form the user submitted inside the iframe. The iframe
+  // never holds the key, so it hands the serialized fields to us instead.
+  function submitForm(msg) {
+    var be = activeBackend();
+    if (!be) { return; }
+    var url = String(msg.url || '');
+    if (!url) { return; }
+    var method = String(msg.method || 'GET').toUpperCase();
+    var enc = String(msg.enctype || '').toLowerCase();
+    var entries = msg.entries || [];
+    var init = { method: method === 'HEAD' ? 'GET' : method };
+    var i, e;
+
+    if (method === 'GET' || method === 'HEAD') {
+      var q = new URLSearchParams();
+      for (i = 0; i < entries.length; i++) {
+        e = entries[i];
+        if (typeof e.value === 'string') { q.append(e.name, e.value); }
+      }
+      var qs = q.toString();
+      if (qs) { url += (url.indexOf('?') >= 0 ? '&' : '?') + qs; }
+    } else {
+      var hasFile = false;
+      for (i = 0; i < entries.length; i++) {
+        if (typeof entries[i].value !== 'string') { hasFile = true; }
+      }
+      if (enc.indexOf('multipart') === 0 || hasFile) {
+        var fd = new FormData();
+        for (i = 0; i < entries.length; i++) { fd.append(entries[i].name, entries[i].value); }
+        init.body = fd;
+      } else {
+        var form = new URLSearchParams();
+        for (i = 0; i < entries.length; i++) { form.append(entries[i].name, entries[i].value); }
+        init.body = form.toString();
+        init.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+      }
+    }
+
+    setStatus('提交表单…', 'busy');
+    log('debug', '提交表单 ' + method + ' ' + url);
+    envelopeRequest(be, url, init).then(function (env) {
+      return handleEnvelope(env, url, { push: true }, 0);
+    }).catch(function (err) {
+      setStatus('提交失败: ' + err.message, 'err');
+      log('err', '表单提交失败: ' + err.message);
+    });
+  }
+
+  function openUrl(raw) {
+    if (state.share) { return openShareUrl(raw); }
+    var be = activeBackend();
+    if (!be) {
+      showWelcome('还没有配置后端，请先在「管理」里添加一个后端和密钥。');
+      return Promise.reject(new Error('没有可用的后端'));
+    }
+    if (!be.key) {
+      showWelcome('后端「' + be.name + '」还没有填写密钥，请打开「管理」补上。');
+      return Promise.reject(new Error('后端密钥为空'));
+    }
+    var url = String(raw || '').trim();
+    if (!url) { return Promise.reject(new Error('请输入网址')); }
+    setStatus('创建会话…', 'busy');
+    log('debug', 'POST /api/session  ' + url);
+
+    return apiFetch(be, 'POST', '/api/session', { uid: state.uid, url: url }).then(function (res) {
+      state.session = { hash: res.hash, proxyBase: res.proxyBase };
+      log('ok', '会话 ' + res.hash + ' → ' + res.url);
+      setBadges(res.hash, state.trusted ? '同源模式' : '沙箱模式');
+      return loadProxyUrl(res.entry, { push: true });
+    }).catch(function (err) {
+      setStatus('失败: ' + err.message, 'err');
+      log('err', err.message);
+      throw err;
+    });
+  }
+
+  function handleNav(url) {
+    if (isProxyUrl(url)) {
+      loadProxyUrl(url, { push: true }).catch(function (err) {
+        setStatus('失败: ' + err.message, 'err');
+        log('err', err.message);
+      });
+      return;
+    }
+    var upstream = proxyToUpstream(url);
+    openUrl(upstream).catch(function () {});
+  }
+
+  /* ---------- messages from the iframe ---------- */
+
+  function onMessage(ev) {
+    var d = ev.data;
+    if (!d || d.awp !== true) { return; }
+    if (el.frame.contentWindow && ev.source !== el.frame.contentWindow) { return; }
+
+    switch (d.type) {
+      case 'nav':
+        log('debug', 'iframe 导航请求 ' + d.url);
+        handleNav(d.url);
+        break;
+      case 'form':
+        submitForm(d);
+        break;
+      case 'url':
+        el.urlInput.value = proxyToUpstream(d.url);
+        break;
+      case 'title':
+        if (d.title) { document.title = d.title + ' - AllWebProxy'; }
+        break;
+      case 'ready':
+        log('debug', 'iframe 就绪');
+        break;
+      case 'pending':
+        setStatus('提交中…', 'busy');
+        break;
+      case 'error':
+        setStatus('iframe 错误: ' + d.error, 'err');
+        log('err', d.error);
+        break;
+    }
+  }
+
+  /* ---------- backend manager ---------- */
+
+  function renderBackends() {
+    el.backendSelect.innerHTML = '';
+    state.backends.forEach(function (be) {
+      var opt = document.createElement('option');
+      opt.value = be.id;
+      opt.textContent = be.name + (be.key ? '' : ' (无密钥)');
+      if (be.id === state.activeId) { opt.selected = true; }
+      el.backendSelect.appendChild(opt);
+    });
+
+    el.backendList.innerHTML = '';
+    state.backends.forEach(function (be) {
+      var row = document.createElement('div');
+      row.className = 'backend-row' + (be.id === state.activeId ? ' active' : '');
+
+      var info = document.createElement('div');
+      var name = document.createElement('div');
+      name.className = 'backend-name';
+      name.textContent = be.name + (be.id === state.activeId ? ' · 当前' : '');
+      var meta = document.createElement('div');
+      meta.className = 'backend-meta';
+      meta.textContent = trimBase(be.base) + '   key=' + (be.key ? maskKey(be.key) : '(未设置)');
+      info.appendChild(name);
+      info.appendChild(meta);
+
+      var actions = document.createElement('div');
+      actions.className = 'backend-actions';
+
+      var status = document.createElement('span');
+      status.className = 'backend-status';
+
+      var testBtn = document.createElement('button');
+      testBtn.className = 'btn ghost small';
+      testBtn.type = 'button';
+      testBtn.textContent = '测试';
+      testBtn.onclick = function () {
+        status.className = 'backend-status';
+        status.textContent = '测试中…';
+        apiFetch(be, 'POST', '/api/verify', {}).then(function (r) {
+          status.className = 'backend-status ok';
+          status.textContent = '可用 · v' + r.version;
+        }).catch(function (err) {
+          status.className = 'backend-status err';
+          status.textContent = '失败: ' + err.message;
+        });
+      };
+
+      var useBtn = document.createElement('button');
+      useBtn.className = 'btn ghost small';
+      useBtn.type = 'button';
+      useBtn.textContent = '设为当前';
+      useBtn.onclick = function () {
+        state.activeId = be.id;
+        localStorage.setItem(LS.active, be.id);
+        renderBackends();
+        showWelcomeIfNeeded();
+      };
+
+      var editBtn = document.createElement('button');
+      editBtn.className = 'btn ghost small';
+      editBtn.type = 'button';
+      editBtn.textContent = '改密钥';
+      editBtn.onclick = function () {
+        var v = window.prompt('输入该后端的密钥', be.key || '');
+        if (v === null) { return; }
+        be.key = v.trim();
+        saveBackends();
+        renderBackends();
+        showWelcomeIfNeeded();
+      };
+
+      var delBtn = document.createElement('button');
+      delBtn.className = 'btn ghost small danger';
+      delBtn.type = 'button';
+      delBtn.textContent = '删除';
+      delBtn.onclick = function () {
+        if (!window.confirm('删除后端「' + be.name + '」？')) { return; }
+        state.backends = state.backends.filter(function (x) { return x.id !== be.id; });
+        if (state.activeId === be.id) {
+          state.activeId = state.backends.length ? state.backends[0].id : '';
+          localStorage.setItem(LS.active, state.activeId);
+        }
+        saveBackends();
+        renderBackends();
+        showWelcomeIfNeeded();
+      };
+
+      actions.appendChild(status);
+      actions.appendChild(testBtn);
+      actions.appendChild(useBtn);
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      el.backendList.appendChild(row);
+    });
+  }
+
+  function maskKey(key) {
+    if (!key) { return ''; }
+    if (key.length <= 10) { return key.slice(0, 2) + '***'; }
+    return key.slice(0, 6) + '…' + key.slice(-4);
+  }
+
+  function showWelcomeIfNeeded() {
+    if (state.share || state.sharePending) { return; }
+    var be = activeBackend();
+    if (!be) {
+      showWelcome('还没有配置后端，请先在「管理」里添加一个后端和密钥。');
+      return;
+    }
+    if (!be.key) {
+      showWelcome('后端「' + be.name + '」还没有填写密钥，请打开「管理」补上。');
+      return;
+    }
+    if (!state.current) { showWelcome(''); }
+  }
+
+  /* ---------- share mode ----------
+   *
+   * A share link opens this page with window.__AWP_SHARE__ already set: the
+   * visitor holds a per-link secret instead of the backend key, and the backend
+   * only lets that session reach the shared host and its subdomains.
+   */
+
+  function shareAllows(host) {
+    if (!state.share) { return true; }
+    var h = String(host || "").toLowerCase();
+    var scope = String(state.share.host || "").toLowerCase();
+    if (!h) { return false; }
+    if (h === scope) { return true; }
+    if (scope.indexOf(":") >= 0) { return false; }
+    return h.slice(-(scope.length + 1)) === "." + scope;
+  }
+
+  function absoluteUrl(raw) {
+    var s = String(raw || "").trim();
+    if (!s) { return null; }
+    if (s.indexOf("://") < 0) { s = "https://" + s; }
+    try { return new URL(s); } catch (e) { return null; }
+  }
+
+  // shareProxyUrl builds a proxy URL for a target inside the share scope. The
+  // hash is fixed by the grant, so no backend round trip is needed.
+  function shareProxyUrl(u) {
+    var base = (state.session && state.session.proxyBase) || "";
+    return base + u.host + (u.pathname || "/") + (u.search || "");
+  }
+
+  function shareExpiryText(sec) {
+    if (!sec) { return "未知"; }
+    try { return new Date(sec * 1000).toLocaleString(); } catch (e) { return String(sec); }
+  }
+
+  function openShareUrl(raw) {
+    var u = absoluteUrl(raw);
+    if (!u) {
+      setStatus("无法识别的网址", "err");
+      return Promise.reject(new Error("无法识别的网址"));
+    }
+    if (!shareAllows(u.host)) {
+      var msg = "分享链接只允许访问 " + state.share.host + " 及其子域";
+      setStatus(msg, "err");
+      log("warn", msg + "：" + u.host);
+      return Promise.reject(new Error(msg));
+    }
+    return loadProxyUrl(shareProxyUrl(u), { push: true }).catch(function (err) {
+      setStatus("失败: " + err.message, "err");
+      log("err", err.message);
+      throw err;
+    });
+  }
+
+  function enterShare(payload) {
+    var s = payload.share || {};
+    state.sharePending = false;
+    state.share = {
+      token: s.token || "",
+      secret: s.secret || "",
+      expiresAt: s.expiresAt || 0,
+      host: s.host || "",
+      url: s.url || ""
+    };
+    state.uid = payload.uid || "";
+    state.session = { hash: payload.hash, proxyBase: payload.proxyBase, share: true };
+    // One synthetic backend keeps the rest of the shell unchanged; nothing is
+    // written to localStorage, so the visitor keeps their own backends.
+    state.backends = [{ id: "share", name: "分享 · " + state.share.host, base: location.origin, key: "" }];
+    state.activeId = "share";
+    document.body.classList.add("is-share");
+    if (el.shareBadge) {
+      el.shareBadge.hidden = false;
+      el.shareBadge.textContent = "分享模式";
+    }
+    if (el.shareBanner && el.shareBannerText) {
+      el.shareBanner.hidden = false;
+      el.shareBannerText.textContent = "只可访问 " + state.share.host +
+        " 及其子域 · 有效期至 " + shareExpiryText(state.share.expiresAt);
+    }
+    if (el.uidInput) { el.uidInput.disabled = true; }
+    hideWelcome();
+    setBadges(payload.hash, "分享模式");
+    log("ok", "分享模式 · " + state.share.host + " · 到期 " + shareExpiryText(state.share.expiresAt));
+    return loadProxyUrl(payload.entry, { push: true });
+  }
+
+  /* ---------- backend console ----------
+   *
+   * A thin, honest window onto the backend API: the frontend sends the shared
+   * key, the backend answers, and the raw status / timing / bytes / JSON are
+   * rendered back to the user. Nothing here is simulated.
+   */
+
+  function consoleTarget() {
+    var be = activeBackend();
+    if (!be) { throw new Error('还没有配置后端'); }
+    if (!be.key) { throw new Error('后端「' + be.name + '」没有密钥'); }
+    return be;
+  }
+
+  // rawRequest never throws on 4xx/5xx: the console must show what came back.
+  function rawRequest(be, method, path, body) {
+    var headers = { 'X-Api-Key': be.key || '' };
+    var init = { method: method, headers: headers, credentials: 'omit', cache: 'no-store' };
+    if (body) {
+      headers['Content-Type'] = 'application/json';
+      init.body = body;
+    }
+    var t0 = performance.now();
+    return fetch(trimBase(be.base) + path, init).then(function (res) {
+      return res.text().then(function (text) {
+        var json = null;
+        try { json = JSON.parse(text); } catch (e) { json = null; }
+        return {
+          method: method,
+          path: path,
+          status: res.status,
+          ok: res.ok,
+          ms: Math.round(performance.now() - t0),
+          bytes: text.length,
+          text: text,
+          json: json
+        };
+      });
+    });
+  }
+
+  function jsonHtml(value) {
+    var out = [];
+    (function walk(v, pad) {
+      var next = pad + '  ';
+      if (v === null) { out.push('<span class="b">null</span>'); return; }
+      var t = typeof v;
+      if (t === 'string') { out.push('<span class="s">"' + escapeHtml(v) + '"</span>'); return; }
+      if (t === 'number') { out.push('<span class="n">' + String(v) + '</span>'); return; }
+      if (t === 'boolean') { out.push('<span class="b">' + String(v) + '</span>'); return; }
+      if (Array.isArray(v)) {
+        if (!v.length) { out.push('[]'); return; }
+        out.push('[\n');
+        v.forEach(function (item, i) {
+          out.push(next);
+          walk(item, next);
+          out.push(i < v.length - 1 ? ',\n' : '\n');
+        });
+        out.push(pad + ']');
+        return;
+      }
+      var keys = Object.keys(v);
+      if (!keys.length) { out.push('{}'); return; }
+      out.push('{\n');
+      keys.forEach(function (k, i) {
+        out.push(next + '<span class="k">"' + escapeHtml(k) + '"</span>: ');
+        walk(v[k], next);
+        out.push(i < keys.length - 1 ? ',\n' : '\n');
+      });
+      out.push(pad + '}');
+    })(value, '');
+    return out.join('');
+  }
+
+  function sessionsTable(list) {
+    if (!list.length) { return '<span class="k">还没有会话</span>'; }
+    var rows = list.map(function (s) {
+      var exp = new Date(s.expiresAt * 1000);
+      return '<tr><td class="mono">' + escapeHtml(s.hash) + '</td>' +
+        '<td class="mono">' + escapeHtml(s.uid || '') + '</td>' +
+        '<td class="mono">' + escapeHtml(s.url || '') + '</td>' +
+        '<td>' + (s.hits == null ? '' : s.hits) + '</td>' +
+        '<td class="mono">' + escapeHtml(exp.toLocaleString()) + '</td></tr>';
+    }).join('');
+    return '<table class="console-table"><thead><tr><th>hash</th><th>uid</th><th>网址</th>' +
+      '<th>命中</th><th>过期</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+
+  function renderConsole(res) {
+    el.reqMeta.className = 'console-meta ' + (res.ok ? 'ok' : 'err');
+    el.reqMeta.textContent = res.method + ' ' + res.path + ' · HTTP ' + res.status + ' · ' +
+      res.ms + 'ms · ' + humanSize(res.bytes);
+    if (res.json && Array.isArray(res.json.sessions)) {
+      el.reqOut.innerHTML = sessionsTable(res.json.sessions);
+      return;
+    }
+    if (res.json) {
+      el.reqOut.innerHTML = jsonHtml(res.json);
+      return;
+    }
+    el.reqOut.textContent = res.text.slice(0, 8000);
+  }
+
+  function consoleFail(err) {
+    el.reqMeta.className = 'console-meta err';
+    el.reqMeta.textContent = '请求失败：' + err.message;
+    el.reqOut.textContent = '';
+  }
+
+  function sendConsole(method, path, body) {
+    var be;
+    try { be = consoleTarget(); } catch (e) { consoleFail(e); return; }
+    el.reqMeta.className = 'console-meta';
+    el.reqMeta.textContent = '请求中…';
+    rawRequest(be, method, path, body).then(renderConsole).catch(consoleFail);
+  }
+
+  function presetSession() {
+    var target = el.urlInput.value.trim() || 'https://example.com';
+    var body = JSON.stringify({ uid: state.uid, url: target });
+    el.reqMethod.value = 'POST';
+    el.reqPath.value = '/api/session';
+    el.reqBody.value = body;
+    sendConsole('POST', '/api/session', body);
+  }
+
+  function openConsole() {
+    if (state.share) {
+      setStatus('分享模式下不开放后端控制台', 'err');
+      return;
+    }
+    openModal('consoleModal');
+    if (!el.reqOut.innerHTML) { sendConsole('GET', '/api/info'); }
+  }
+
+  // runPreview shows the whole content path end to end: mint a session, fetch
+  // the document in envelope mode, decrypt it locally, print what came out.
+  function runPreview() {
+    var be;
+    try { be = consoleTarget(); } catch (e) { el.previewOut.textContent = e.message; return; }
+    var raw = el.previewUrl.value.trim();
+    if (!raw) { el.previewOut.textContent = '请输入网址'; return; }
+    el.previewOut.textContent = '请求中…';
+
+    apiFetch(be, 'POST', '/api/session', { uid: state.uid, url: raw }).then(function (res) {
+      return envelopeRequest(be, res.entry).then(function (env) {
+        var info = [];
+        info.push('hash      ' + res.hash);
+        info.push('upstream  ' + (env.url || res.url));
+        info.push('kind      ' + env.kind + ' · status ' + env.status);
+        var body = '';
+        if (!env.ct) {
+          info.push('body      非文本，静态链接 ' + (env.target || ''));
+        } else {
+          var t0 = performance.now();
+          var key = envelopeKey(be.key, env.hash);
+          var aad = AWP.aadString(env.v, env.hash, env.kind, env.status, env.ts);
+          var plain = AWP.gcmDecrypt(key, AWP.b64uDecode(env.nonce), AWP.b64uDecode(env.ct), aad);
+          var ms = Math.round(performance.now() - t0);
+          var ctype = (env.headers && env.headers['content-type']) || '';
+          body = decodeText(plain, ctype);
+          info.push('cipher    ' + humanSize(Math.round(env.ct.length * 3 / 4)) + ' · ' + ctype);
+          info.push('plain     ' + humanSize(plain.length) + ' · 解密 ' + ms + 'ms');
+        }
+        el.previewOut.innerHTML = '<pre>' + escapeHtml(info.join('\n')) + '</pre>' +
+          (body ? '<pre>' + escapeHtml(body.slice(0, 1200)) + '</pre>' : '');
+      });
+    }).catch(function (err) {
+      el.previewOut.textContent = '失败：' + err.message;
+    });
+  }
+
+  /* ---------- share link creation ---------- */
+
+  function openShareModal() {
+    if (state.share) { return; }
+    var be = activeBackend();
+    if (!be) { setStatus("先添加一个后端", "err"); return; }
+    if (!be.key) { setStatus("后端「" + be.name + "」还没有密钥", "err"); return; }
+    var target = (state.current && state.current.upstream) || el.urlInput.value || "";
+    el.shareTarget.value = target;
+    el.shareResult.classList.add("hidden");
+    el.shareMeta.textContent = "";
+    el.shareLink.value = "";
+    openModal("shareModal");
+  }
+
+  function createShareLink() {
+    var be = activeBackend();
+    if (!be || !be.key) { return; }
+    var target = String(el.shareTarget.value || "").trim();
+    if (!target) {
+      el.shareMeta.textContent = "请填写要分享的网址";
+      return;
+    }
+    var ttl = parseInt(el.shareTtl.value, 10) || 86400;
+    el.shareResult.classList.remove("hidden");
+    el.shareMeta.textContent = "生成中…";
+    el.shareLink.value = "";
+    apiFetch(be, "POST", "/api/share", { uid: state.uid, url: target, ttl: ttl }).then(function (res) {
+      state.shareLast = { token: res.token, link: res.link };
+      el.shareLink.value = res.link;
+      el.shareMeta.textContent = "有效期至 " + shareExpiryText(res.expiresAt) +
+        " · 可访问 " + res.host + " 及其子域";
+      log("ok", "分享链接 " + res.link);
+    }).catch(function (err) {
+      el.shareMeta.textContent = "失败: " + err.message;
+      log("err", "创建分享链接失败: " + err.message);
+    });
+  }
+
+  function copyShareLink() {
+    var text = el.shareLink.value;
+    if (!text) { return; }
+    var fallback = function () {
+      el.shareLink.focus();
+      el.shareLink.select();
+      el.shareMeta.textContent = "已选中，请按 Ctrl+C 复制";
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        el.shareMeta.textContent = "已复制到剪贴板";
+      }, fallback);
+      return;
+    }
+    fallback();
+  }
+
+  function revokeShareLink() {
+    var be = activeBackend();
+    var last = state.shareLast;
+    if (!be || !last || !last.token) { return; }
+    apiFetch(be, "DELETE", "/api/share/" + last.token, null).then(function () {
+      state.shareLast = null;
+      el.shareLink.value = "";
+      el.shareMeta.textContent = "已撤销，链接立即失效";
+      log("warn", "分享链接已撤销");
+    }).catch(function (err) {
+      el.shareMeta.textContent = "撤销失败: " + err.message;
+    });
+  }
+
+  /* ---------- wiring ---------- */
+
+  function bind() {
+    el.goBtn.onclick = function () { goFromInput(); };
+    el.urlInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); goFromInput(); }
+    });
+
+    el.backendSelect.onchange = function () {
+      state.activeId = el.backendSelect.value;
+      localStorage.setItem(LS.active, state.activeId);
+      renderBackends();
+      showWelcomeIfNeeded();
+    };
+
+    el.brandHome.onclick = function () { showWelcome(''); };
+    el.manageBtn.onclick = function () { renderBackends(); openModal('manageModal'); };
+    el.settingsBtn.onclick = function () { openSettings(); };
+    el.logBtn.onclick = function () { el.logPanel.classList.toggle('hidden'); };
+    el.closeLogBtn.onclick = function () { el.logPanel.classList.add('hidden'); };
+    el.clearLogBtn.onclick = function () { state.logs = []; el.logBody.innerHTML = ''; };
+
+    // The hero field is a mirror of #urlInput: typing keeps both in sync so the
+    // console, history and "current url" logic keep reading one source of truth.
+    el.heroForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      el.urlInput.value = el.heroInput.value.trim();
+      goFromInput();
+    });
+    el.heroInput.addEventListener('input', function () {
+      el.urlInput.value = el.heroInput.value;
+    });
+    el.heroManageBtn.onclick = function () { renderBackends(); openModal('manageModal'); };
+    el.heroConsoleBtn.onclick = function () { openConsole(); };
+    el.consoleBtn.onclick = function () { openConsole(); };
+    el.shareBtn.onclick = function () { openShareModal(); };
+    el.shareCreateBtn.onclick = function () { createShareLink(); };
+    el.shareCopyBtn.onclick = function () { copyShareLink(); };
+    el.shareRevokeBtn.onclick = function () { revokeShareLink(); };
+    el.shareOpenBtn.onclick = function () {
+      if (el.shareLink.value) { window.open(el.shareLink.value, '_blank', 'noopener'); }
+    };
+    el.heroCryptoBtn.onclick = function () {
+      if (el.cryptoSection) { el.cryptoSection.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    };
+
+    el.reqSendBtn.onclick = function () {
+      sendConsole(el.reqMethod.value, el.reqPath.value.trim() || '/api/info', el.reqBody.value.trim());
+    };
+    el.previewBtn.onclick = function () { runPreview(); };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-preset]'), function (btn) {
+      btn.onclick = function () {
+        var which = btn.getAttribute('data-preset');
+        if (which === 'session') { presetSession(); return; }
+        var map = {
+          health: ['GET', '/api/health', ''],
+          info: ['GET', '/api/info', ''],
+          sessions: ['GET', '/api/sessions', ''],
+          verify: ['POST', '/api/verify', '']
+        };
+        var hit = map[which];
+        if (!hit) { return; }
+        el.reqMethod.value = hit[0];
+        el.reqPath.value = hit[1];
+        el.reqBody.value = hit[2];
+        sendConsole(hit[0], hit[1], hit[2]);
+      };
+    });
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-close]'), function (btn) {
+      btn.onclick = function () { closeModal(btn.getAttribute('data-close')); };
+    });
+
+    el.addBackendForm.onsubmit = function (ev) {
+      ev.preventDefault();
+      var f = ev.target;
+      var name = f.name.value.trim() || 'backend';
+      var base = trimBase(f.base.value.trim());
+      var key = f.key.value.trim();
+      if (!base) { return; }
+      if (!/^https?:\/\//i.test(base)) { base = 'https://' + base; }
+      state.backends.push({ id: randomId(), name: name, base: base, key: key });
+      state.activeId = state.backends[state.backends.length - 1].id;
+      localStorage.setItem(LS.active, state.activeId);
+      saveBackends();
+      f.reset();
+      renderBackends();
+      showWelcomeIfNeeded();
+    };
+
+    el.useThisOriginBtn.onclick = function () {
+      var f = el.addBackendForm;
+      f.base.value = location.origin;
+      if (!f.name.value) { f.name.value = location.host || '本机'; }
+    };
+
+    el.saveSettingsBtn.onclick = function () {
+      var uid = el.uidInput.value.trim();
+      if (uid) {
+        state.uid = uid;
+        localStorage.setItem(LS.uid, uid);
+      }
+      state.trusted = el.trustedToggle.checked;
+      localStorage.setItem(LS.trusted, state.trusted ? '1' : '0');
+      state.verbose = el.verboseToggle.checked;
+      localStorage.setItem(LS.verbose, state.verbose ? '1' : '0');
+      applySandbox();
+      setBadges(state.session && state.session.hash, state.trusted ? '同源模式' : '沙箱模式');
+      closeModal('settingsModal');
+      log('debug', '设置已保存 uid=' + state.uid + ' trusted=' + state.trusted);
+    };
+
+    el.backBtn.onclick = function () {
+      if (state.hIndex <= 0) { return; }
+      state.hIndex--;
+      var h = state.history[state.hIndex];
+      state.session = { hash: h.hash };
+      loadProxyUrl(h.proxyUrl, { push: false }).catch(function (err) {
+        setStatus('失败: ' + err.message, 'err');
+      });
+      updateNavButtons();
+    };
+
+    el.fwdBtn.onclick = function () {
+      if (state.hIndex >= state.history.length - 1) { return; }
+      state.hIndex++;
+      var h = state.history[state.hIndex];
+      state.session = { hash: h.hash };
+      loadProxyUrl(h.proxyUrl, { push: false }).catch(function (err) {
+        setStatus('失败: ' + err.message, 'err');
+      });
+      updateNavButtons();
+    };
+
+    el.reloadBtn.onclick = function () {
+      var cur = state.current;
+      if (cur && cur.proxyUrl) {
+        loadProxyUrl(cur.proxyUrl, { push: false }).catch(function (err) {
+          setStatus('失败: ' + err.message, 'err');
+        });
+      } else {
+        goFromInput();
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+  }
+
+  function goFromInput() {
+    var v = el.urlInput.value.trim();
+    if (!v) { return; }
+    openUrl(v).catch(function () {});
+  }
+
+  function openSettings() {
+    el.uidInput.value = state.uid;
+    el.trustedToggle.checked = state.trusted;
+    el.verboseToggle.checked = state.verbose;
+    openModal('settingsModal');
+  }
+
+  function boot() {
+    grab();
+    state.sharePending = !!(window.__AWP_SHARE__ && window.__AWP_SHARE__.share);
+    loadState();
+    applySandbox();
+    bind();
+    renderBackends();
+    updateNavButtons();
+    setBadges('', state.trusted ? '同源模式' : '沙箱模式');
+    showWelcomeIfNeeded();
+    log('debug', 'frontend ready, uid=' + state.uid + ', backends=' + state.backends.length);
+
+    if (state.sharePending) {
+      enterShare(window.__AWP_SHARE__).catch(function (err) {
+        setStatus('分享链接加载失败: ' + err.message, 'err');
+        log('err', err.message);
+      });
+    }
+
+    apiFetch(activeBackend(), 'GET', '/api/info').then(function (info) {
+      el.verLabel.textContent = 'v' + info.version;
+      if (info.envelopeVersion !== 1) {
+        log('warn', '后端信封版本为 ' + info.envelopeVersion + '，前端只支持 1');
+      }
+    }).catch(function () {});
+
+    if (location.hash && location.hash.indexOf('#u=') === 0) {
+      var target = decodeURIComponent(location.hash.slice(3));
+      if (target) { openUrl(target).catch(function () {}); }
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();

@@ -1,0 +1,421 @@
+'use strict';
+/*
+ * End-to-end test: real allwebproxy binary + the real frontend crypto module.
+ * Usage: node test/e2e.js [path-to-binary]
+ */
+const http = require('http');
+const net = require('net');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const AWP = require(path.join(__dirname, '..', 'web', 'crypto.js'));
+
+const KEY = 'e2e-key-123';
+const SECRET = 'e2e-secret-456-0123456789';
+const UID = 'u_e2e';
+const BIN = process.argv[2] || path.join(__dirname, '..', 'tmp', 'awp.exe');
+
+let passed = 0;
+const failures = [];
+
+function check(name, cond, extra) {
+  if (cond) { passed++; console.log('  ok   ' + name); return; }
+  failures.push(name + (extra ? ' :: ' + extra : ''));
+  console.log('  FAIL ' + name + (extra ? ' :: ' + extra : ''));
+}
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+
+function html(body) {
+  return { type: 'text/html; charset=utf-8', body: '<!doctype html><html><head><title>t</title></head><body>' + body + '</body></html>' };
+}
+
+function makeUpstream(routes) {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const url = req.url.split('?')[0];
+      const route = routes[url];
+      if (!route) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('nope'); return; }
+      route(req, res);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server: server, port: server.address().port }));
+  });
+}
+
+// Minimal websocket endpoint: real handshake, then echo every byte back so the
+// test can prove the tunnel is transparent in both directions.
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const wsSeen = [];
+
+function wsAccept(key) {
+  return crypto.createHash('sha1').update(String(key) + WS_GUID).digest('base64');
+}
+
+// wsClient performs a raw websocket handshake through the proxy.
+function wsClient(port, target, headers) {
+  return new Promise(function (resolve) {
+    const key = crypto.randomBytes(16).toString('base64');
+    const sock = net.connect(port, '127.0.0.1');
+    let buf = Buffer.alloc(0);
+    let done = false;
+    let sent = false;
+    const timer = setTimeout(function () { finish({ error: 'timeout', buf: buf.toString('latin1') }); }, 8000);
+
+    function finish(res) {
+      if (done) { return; }
+      done = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch (e) {}
+      resolve(res);
+    }
+
+    sock.on('connect', function () {
+      let req = 'GET ' + target + ' HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\n'
+        + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+        + 'Sec-WebSocket-Key: ' + key + '\r\nSec-WebSocket-Version: 13\r\n';
+      Object.keys(headers || {}).forEach(function (k) { req += k + ': ' + headers[k] + '\r\n'; });
+      sock.write(req + '\r\n');
+    });
+    sock.on('data', function (chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      const headEnd = buf.indexOf('\r\n\r\n');
+      if (!done && headEnd < 0) { return; }
+      if (!done) {
+        const head = buf.slice(0, headEnd).toString('latin1');
+        const rest = buf.slice(headEnd + 4);
+        const status = parseInt((head.split('\r\n')[0].split(' ')[1] || '0'), 10);
+        if (status !== 101) { finish({ status: status, head: head }); return; }
+        if (sent) { return; }
+        sent = true;
+        sock.write('PING-123');       // raw bytes, echoed back by the upstream
+        setTimeout(function () {
+          finish({ status: status, head: head, echo: buf.slice(buf.indexOf('\r\n\r\n') + 4).toString('latin1') });
+        }, 400);
+      }
+    });
+    sock.on('error', function (err) { finish({ error: String(err && err.message || err) }); });
+  });
+}
+
+function textRoute(text, ctype) {
+  return function (req, res) {
+    res.writeHead(200, { 'Content-Type': ctype || 'text/plain; charset=utf-8' });
+    res.end(text);
+  };
+}
+
+function htmlRoute(body) {
+  return function (req, res) {
+    const r = html(body);
+    res.writeHead(200, { 'Content-Type': r.type });
+    res.end(r.body);
+  };
+}
+
+async function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+
+async function waitHealth(base) {
+  for (let i = 0; i < 100; i++) {
+    try {
+      const res = await fetch(base + '/api/health');
+      if (res.ok) { return true; }
+    } catch (e) {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return false;
+}
+
+async function createSession(base, key, uid, url) {
+  const res = await fetch(base + '/api/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Api-Key': key },
+    body: JSON.stringify({ uid: uid, url: url })
+  });
+  let body = null;
+  try { body = await res.json(); } catch (e) {}
+  return { status: res.status, body: body };
+}
+
+function envelopeHeaders(uid, key, extra) {
+  const h = { 'X-Awp-Mode': 'envelope', 'X-Awp-Uid': uid, 'X-Api-Key': key };
+  if (extra) { Object.keys(extra).forEach((k) => { h[k] = extra[k]; }); }
+  return h;
+}
+
+async function envelopeRequest(proxyBase, uid, key, rel, init) {
+  const opts = { method: (init && init.method) || 'GET', headers: envelopeHeaders(uid, key, init && init.headers) };
+  if (init && init.body !== undefined) { opts.body = init.body; }
+  const res = await fetch(proxyBase + rel, opts);
+  if (res.status !== 200) { return { status: res.status, env: null }; }
+  const env = await res.json();
+  return { status: 200, env: env };
+}
+
+function open(env, key) {
+  const k = AWP.deriveEnvelopeKey(key, env.hash);
+  const nonce = AWP.b64uDecode(env.nonce);
+  const ct = AWP.b64uDecode(env.ct);
+  const aad = AWP.utf8(AWP.aadString(env.v, env.hash, env.kind, env.status, env.ts));
+  return AWP.fromUtf8(AWP.gcmDecrypt(k, nonce, ct, aad));
+}
+
+async function main() {
+  // Filled in once the second upstream knows its port.
+  const refs = { hostB: '127.0.0.1:1' };
+  const routesA = {
+    '/': function (req, res) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>t</title></head><body><h1>home</h1>'
+        + '<a id="rel" href="/next">next</a>'
+        + '<a id="cross" href="http://' + refs.hostB + '/other">cross</a>'
+        + '<img id="pic" src="/img.png">'
+        + '<link rel="stylesheet" href="/s.css"></body></html>');
+    },
+    '/next': htmlRoute('<h1>second page</h1>'),
+    '/img.png': function (req, res) { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(PNG); },
+    '/s.css': textRoute('body{background:url(/bg.png)}', 'text/css'),
+    '/bg.png': function (req, res) { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(PNG); },
+    '/r': function (req, res) { res.writeHead(302, { Location: '/next' }); res.end(); },
+    '/setcookie': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/plain', 'Set-Cookie': 'sid=abc123; Path=/' }); res.end('cookie set'); },
+    '/echo-cookie': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('cookie=' + String(req.headers.cookie || '')); },
+    '/headers': function (req, res) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(JSON.stringify(req.headers));
+    },
+    '/form': function (req, res) {
+      let body = '';
+      req.on('data', (c) => { body += c.toString('utf8'); });
+      req.on('end', function () { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('posted:' + body); });
+    },
+    '/meta': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<html><head><meta http-equiv="refresh" content="0;url=/next"></head><body>m</body></html>'); },
+    '/headless': function (req, res) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<p>no head here</p>'); }
+  };
+  const routesB = { '/other': htmlRoute('<h1>other host page</h1>') };
+
+  const upA = await makeUpstream(routesA);
+  const upB = await makeUpstream(routesB);
+
+  upA.server.on('upgrade', function (req, socket) {
+    wsSeen.push({ url: req.url, headers: req.headers });
+    if (req.url.indexOf('/ws-deny') === 0) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nno ws');
+      socket.destroy();
+      return;
+    }
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+      + 'Sec-WebSocket-Accept: ' + wsAccept(req.headers['sec-websocket-key']) + '\r\n\r\n');
+    socket.on('data', function (b) { socket.write(b); });
+    socket.on('error', function () {});
+  });
+  const hostA = '127.0.0.1:' + upA.port;
+  const hostB = '127.0.0.1:' + upB.port;
+  refs.hostB = hostB;
+
+  const port = await freePort();
+  const base = 'http://127.0.0.1:' + port;
+  // Piped stdio is blocked by the host sandbox, so the server logs go to a file.
+  const serverLog = path.join(__dirname, '..', 'tmp', 'logs', 'e2e-server.log');
+  const logFd = fs.openSync(serverLog, 'w');
+  const child = spawn(BIN, ['--listen', '127.0.0.1:' + port, '--api-key', KEY, '--secret', SECRET,
+    '--allow-private', '--state-dir', path.join(__dirname, '..', 'tmp', 'e2e-state'), '--log-level', 'warn',
+    '--persist-interval', '1s'],
+    { stdio: ['ignore', logFd, logFd] });
+  let childLog = '';
+  try { childLog = fs.readFileSync(serverLog, 'utf8'); } catch (e) {}
+
+  function cleanup(code) {
+    try { child.kill(); } catch (e) {}
+    upA.server.close();
+    upB.server.close();
+    setTimeout(function () { process.exit(code); }, 150);
+  }
+
+  try {
+    const healthy = await waitHealth(base);
+    if (!healthy) {
+      try { childLog = fs.readFileSync(serverLog, 'utf8'); } catch (e) {}
+      console.log('server did not start: ' + childLog);
+      cleanup(1);
+      return;
+    }
+
+    console.log('== api ==');
+    const hres = await fetch(base + '/api/health');
+    const hbody = await hres.json();
+    check('health reports ok', hbody.ok === true, JSON.stringify(hbody).slice(0, 120));
+
+    const noKey = await createSession(base, '', UID, 'http://' + hostA + '/');
+    check('session without key is rejected', noKey.status === 401, 'status ' + noKey.status);
+
+    const badKey = await createSession(base, 'wrong', UID, 'http://' + hostA + '/');
+    check('session with wrong key is rejected', badKey.status === 401, 'status ' + badKey.status);
+
+    const created = await createSession(base, KEY, UID, 'http://' + hostA + '/');
+    check('session created', created.status === 200 && created.body && created.body.ok !== false, JSON.stringify(created.body).slice(0, 160));
+    const hash = created.body.hash;
+    const proxyBase = created.body.proxyBase;
+    check('hash is 22 chars', typeof hash === 'string' && hash.length === 22, String(hash));
+    check('proxyBase points at the hash', proxyBase === base + '/p/' + hash + '/', proxyBase);
+
+    const second = await createSession(base, KEY, UID, 'http://' + hostA + '/');
+    check('a new visit gets a new hash', second.body.hash !== hash, second.body.hash);
+
+    console.log('== documents ==');
+    const doc = await envelopeRequest(proxyBase, UID, KEY, hostA + '/');
+    check('document envelope returned', doc.status === 200 && doc.env && doc.env.ok === true, JSON.stringify(doc.env && doc.env.error));
+    const text = open(doc.env, KEY);
+    check('decrypted html contains the page', text.indexOf('home') >= 0);
+    check('bootstrap script injected', text.indexOf('/_awp/boot.js') >= 0);
+    check('base href injected', text.indexOf('<base href="') >= 0);
+    check('relative link rewritten', text.indexOf('/p/' + hash + '/' + hostA + '/next') >= 0, text.slice(0, 400));
+    check('image src rewritten', text.indexOf('/p/' + hash + '/' + hostA + '/img.png') >= 0);
+    check('stylesheet rewritten', text.indexOf('/p/' + hash + '/' + hostA + '/s.css') >= 0);
+    check('cross host link rewritten', text.indexOf('/p/' + hash + '/' + hostB + '/other') >= 0, text.slice(0, 500));
+
+    console.log('== assets ==');
+    const imgRes = await fetch(proxyBase + hostA + '/img.png');
+    const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+    check('static image served directly', imgRes.status === 200 && imgBuf.equals(PNG), 'status ' + imgRes.status + ' bytes ' + imgBuf.length);
+    const cssRes = await fetch(proxyBase + hostA + '/s.css');
+    const cssText = await cssRes.text();
+    check('css url rewritten', cssText.indexOf('/p/' + hash + '/' + hostA + '/bg.png') >= 0, cssText.slice(0, 200));
+
+    console.log('== redirects ==');
+    const redir = await envelopeRequest(proxyBase, UID, KEY, hostA + '/r');
+    check('redirect reported as envelope', redir.env && redir.env.kind === 'redirect', JSON.stringify(redir.env).slice(0, 200));
+    check('redirect target is a proxy url', redir.env && String(redir.env.redirect).indexOf(proxyBase) === 0, redir.env && redir.env.redirect);
+    const nextRel = redir.env.redirect.slice(proxyBase.length);
+    const page2 = await envelopeRequest(proxyBase, UID, KEY, nextRel);
+    check('following the redirect yields page two', page2.env && open(page2.env, KEY).indexOf('second page') >= 0);
+
+    console.log('== multi host ==');
+    const other = await envelopeRequest(proxyBase, UID, KEY, hostB + '/other');
+    check('cross host navigation works', other.env && other.env.ok === true && open(other.env, KEY).indexOf('other host page') >= 0, JSON.stringify(other.env && other.env.error));
+
+    console.log('== forms and cookies ==');
+    const posted = await envelopeRequest(proxyBase, UID, KEY, hostA + '/form', {
+      method: 'POST', body: 'a=1&b=2', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+    });
+    const postedText = posted.env ? open(posted.env, KEY) : '';
+    check('form post reaches upstream', postedText.indexOf('posted:a=1&b=2') >= 0, postedText.slice(0, 120));
+
+    await envelopeRequest(proxyBase, UID, KEY, hostA + '/setcookie');
+    const echo = await envelopeRequest(proxyBase, UID, KEY, hostA + '/echo-cookie');
+    check('server side cookie jar replays cookies', echo.env && open(echo.env, KEY).indexOf('sid=abc123') >= 0, echo.env ? open(echo.env, KEY) : '');
+
+    const hdr = await envelopeRequest(proxyBase, UID, KEY, hostA + '/headers');
+    const hdrText = hdr.env ? open(hdr.env, KEY).toLowerCase() : '';
+    check('api key is not forwarded upstream', hdrText.length > 0 && hdrText.indexOf('x-api-key') < 0, hdrText.slice(0, 200));
+
+    console.log('== websocket ==');
+    const wsPath = '/p/' + hash + '/' + hostA + '/ws?room=1';
+    const ws = await wsClient(port, wsPath);
+    check('websocket upgrade tunnels through the proxy', ws.status === 101, JSON.stringify(ws).slice(0, 200));
+    check('websocket bytes are relayed both ways', ws.echo === 'PING-123', JSON.stringify(ws.echo));
+    const seen = wsSeen[wsSeen.length - 1] || { headers: {}, url: '' };
+    check('websocket keeps the upstream path and query', seen.url === '/ws?room=1', seen.url);
+    check('websocket origin is rewritten to the upstream', String(seen.headers.origin || '') === 'http://' + hostA, String(seen.headers.origin));
+    check('websocket does not forward the api key', !seen.headers['x-api-key'], JSON.stringify(seen.headers).slice(0, 200));
+    const wsDeny = await wsClient(port, '/p/' + hash + '/' + hostA + '/ws-deny');
+    check('websocket refusal is passed through', wsDeny.status === 403, JSON.stringify(wsDeny).slice(0, 160));
+
+    console.log('== rewrite extras ==');
+    const metaDoc = await envelopeRequest(proxyBase, UID, KEY, hostA + '/meta');
+    check('meta refresh converted to data attribute', metaDoc.env && open(metaDoc.env, KEY).indexOf('data-awp-refresh') >= 0);
+    const headless = await envelopeRequest(proxyBase, UID, KEY, hostA + '/headless');
+    const headlessText = headless.env ? open(headless.env, KEY) : '';
+    check('bootstrap injected without a head tag', headlessText.indexOf('/_awp/boot.js') >= 0, headlessText.slice(0, 160));
+
+    console.log('== auth on proxy paths ==');
+    const wrongKeyFetch = await fetch(proxyBase + hostA + '/', { headers: envelopeHeaders(UID, 'nope') });
+    check('proxy rejects a wrong key', wrongKeyFetch.status === 401, 'status ' + wrongKeyFetch.status);
+    const wrongUid = await fetch(proxyBase + hostA + '/', { headers: envelopeHeaders('u_someone_else', KEY) });
+    check('proxy rejects another uid', wrongUid.status === 403, 'status ' + wrongUid.status);
+
+    console.log('== ssrf ==');
+    // This server runs with --allow-private so it can reach the fake upstreams;
+    // the SSRF guard itself is covered by the Go tests.
+    const priv = await createSession(base, KEY, UID, 'http://10.0.0.1/');
+    check('allow-private permits private targets', priv.status === 200, 'status ' + priv.status);
+    const fileUrl = await createSession(base, KEY, UID, 'file:///etc/passwd');
+    check('file scheme rejected', fileUrl.status === 400 || fileUrl.status === 403, 'status ' + fileUrl.status);
+
+    console.log('== share links ==');
+    const shareRes = await fetch(base + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 3600 })
+    });
+    const share = await shareRes.json();
+    check('share link created', shareRes.status === 200 && !!share.link, JSON.stringify(share).slice(0, 160));
+    check('share link points at /s/', String(share.link || '').indexOf('/s/') > 0, share.link);
+    check('share payload hides the api key', JSON.stringify(share).indexOf(KEY) < 0);
+
+    const pageRes = await fetch(share.link);
+    const pageText = await pageRes.text();
+    check('share page embeds the grant', pageRes.status === 200 && pageText.indexOf('window.__AWP_SHARE__') > 0, 'status ' + pageRes.status);
+
+    const shareEnvRes = await fetch(share.entry, {
+      headers: { 'X-Awp-Mode': 'envelope', 'X-Awp-Uid': UID, 'X-Awp-Share': share.share.secret }
+    });
+    const shareEnv = shareEnvRes.status === 200 ? await shareEnvRes.json() : null;
+    check('share envelope decrypts with the link secret',
+      !!shareEnv && open(shareEnv, share.share.secret).indexOf('home') >= 0, 'status ' + shareEnvRes.status);
+
+    const noShareRes = await fetch(share.entry, { headers: { 'X-Awp-Mode': 'envelope', 'X-Awp-Uid': UID } });
+    check('share envelope without the link secret is refused', noShareRes.status === 401, 'status ' + noShareRes.status);
+
+    const outsideRes = await fetch(base + '/p/' + share.hash + '/' + hostB + '/other', { headers: { 'X-Awp-Uid': UID } });
+    const outsideText = await outsideRes.text();
+    check('share link refuses another host', outsideRes.status === 403 && outsideText.indexOf('only allows') > 0, 'status ' + outsideRes.status);
+
+    const revokeRes = await fetch(base + '/api/share/' + share.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
+    check('share link revoked', revokeRes.status === 200, 'status ' + revokeRes.status);
+    const afterRevoke = await fetch(share.link);
+    check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
+
+    console.log('== persistence ==');
+    // Give the 1s flusher a moment, then restart the binary on the same port.
+    await new Promise(function (r) { setTimeout(r, 1600); });
+    try { child.kill(); } catch (e) {}
+    await new Promise(function (r) { setTimeout(r, 900); });
+    const logFd2 = fs.openSync(path.join(__dirname, '..', 'tmp', 'logs', 'e2e-server2.log'), 'w');
+    const child2 = spawn(BIN, ['--listen', '127.0.0.1:' + port, '--api-key', KEY, '--secret', SECRET,
+      '--allow-private', '--state-dir', path.join(__dirname, '..', 'tmp', 'e2e-state'), '--log-level', 'warn',
+      '--persist-interval', '1s'], { stdio: ['ignore', logFd2, logFd2] });
+    try {
+      const healthy2 = await waitHealth(base);
+      const restored = await fetch(base + '/api/session/' + hash, { headers: { 'X-Api-Key': KEY } });
+      let restoredBody = null;
+      try { restoredBody = await restored.json(); } catch (e) {}
+      check('session survives a restart', healthy2 && restored.status === 200, 'status ' + restored.status + ' ' + JSON.stringify(restoredBody).slice(0, 120));
+      const afterRestart = await envelopeRequest(proxyBase, UID, KEY, hostA + '/echo-cookie');
+      check('cookies survive a restart', afterRestart.env && open(afterRestart.env, KEY).indexOf('sid=abc123') >= 0,
+        afterRestart.env ? open(afterRestart.env, KEY) : 'no envelope');
+    } finally {
+      try { child2.kill(); } catch (e) {}
+      try { fs.closeSync(logFd2); } catch (e) {}
+    }
+  } catch (err) {
+    failures.push('exception: ' + (err && err.stack ? err.stack : err));
+    console.log(err && err.stack ? err.stack : err);
+  }
+
+  console.log('');
+  console.log('passed: ' + passed + ', failed: ' + failures.length);
+  if (failures.length) {
+    failures.forEach(function (f) { console.log('  - ' + f); });
+    cleanup(1);
+    return;
+  }
+  cleanup(0);
+}
+
+main();

@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>AllWebProxy</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f7cff'/%3E%3Cpath d='M9 20l7-9 7 9' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <div class="brand" id="brandHome" title="回到首页">
+      <span class="logo">AWP</span>
+      <span class="title">AllWebProxy</span>
+      <span class="ver" id="verLabel"></span>
+      <span class="share-badge" id="shareBadge" hidden>分享模式</span>
+    </div>
+    <div class="topbar-right">
+      <label class="backend-pick">
+        <span>后端</span>
+        <select id="backendSelect"></select>
+      </label>
+      <button class="btn ghost" id="shareBtn" title="创建分享链接">分享</button>
+      <button class="btn ghost" id="manageBtn" title="管理后端">管理</button>
+      <button class="btn ghost" id="settingsBtn" title="设置">设置</button>
+      <button class="btn ghost" id="consoleBtn" title="后端控制台">控制台</button>
+      <button class="btn ghost" id="logBtn" title="日志">日志</button>
+    </div>
+  </header>
+
+  <div class="omnibox">
+    <button class="icon-btn" id="backBtn" title="后退">&#8592;</button>
+    <button class="icon-btn" id="fwdBtn" title="前进">&#8594;</button>
+    <button class="icon-btn" id="reloadBtn" title="刷新">&#8635;</button>
+    <input id="urlInput" type="text" spellcheck="false" autocomplete="off"
+           placeholder="输入网址后回车，例如 https://example.com">
+    <button class="btn primary" id="goBtn">前往</button>
+  </div>
+
+  <div class="share-banner" id="shareBanner" hidden>
+    <span class="share-dot" aria-hidden="true"></span>
+    <span id="shareBannerText"></span>
+  </div>
+
+  <div class="statusbar">
+    <span class="dot" id="statusDot"></span>
+    <span id="statusText">就绪</span>
+    <span class="spacer"></span>
+    <span id="modeBadge" class="badge"></span>
+    <span id="hashBadge" class="badge mono"></span>
+  </div>
+
+  <main class="stage">
+    <div class="bgfx" id="bgfx" aria-hidden="true">
+      <span class="blob b1"></span>
+      <span class="blob b2"></span>
+      <span class="blob b3"></span>
+      <div class="bg-grid"></div>
+      <div class="bg-vignette"></div>
+    </div>
+    <div id="welcome" class="welcome">
+      <div class="home">
+        <section class="hero-home">
+          <span class="hero-badge">AES-256-GCM · HKDF-SHA256 · 单文件静态二进制</span>
+          <h1 class="hero-name">AllWebProxy</h1>
+          <p class="hero-tagline">
+            在浏览器里打开任意网站，链路只传密文。后端替你抓取页面，前端在本地解密后渲染。
+          </p>
+          <form class="hero-form" id="heroForm" autocomplete="off">
+            <input id="heroInput" type="text" spellcheck="false"
+                   placeholder="输入网址后回车，例如 https://example.com">
+            <button class="btn primary" id="heroGoBtn" type="submit">前往</button>
+          </form>
+          <div class="hero-tips">
+            <span>回车即走</span><span class="dot-sep">·</span>
+            <span>http / https</span><span class="dot-sep">·</span>
+            <span>每次访问独立 hash</span>
+          </div>
+          <div class="hero-actions">
+            <button class="btn ghost" id="heroCryptoBtn">加密原理</button>
+            <button class="btn ghost" id="heroConsoleBtn">后端控制台</button>
+            <button class="btn ghost" id="heroManageBtn">管理后端</button>
+          </div>
+          <div id="welcomeWarn" class="warn hidden"></div>
+        </section>
+
+        <section class="cards">
+          <div class="card">
+            <div class="card-icon">&#128274;</div>
+            <h3>信封加密</h3>
+            <p>文档正文用 AES-256-GCM 加密后以 JSON 返回，密钥由 API key 与本次会话 hash 经 HKDF 派生，永不下发。</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">&#128279;</div>
+            <h3>每次访问独立 hash</h3>
+            <p>HMAC(密钥, uid + 网址 + 随机数) 生成 22 字符的会话 hash，作为反代路径前缀；同一个网址每次访问都不同。</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">&#128260;</div>
+            <h3>跳转与表单接管</h3>
+            <p>3xx、meta refresh、页面内点击、表单提交、WebSocket 握手都被重写进同一个 hash 空间，跨站也不会断。</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">&#127760;</div>
+            <h3>多后端</h3>
+            <p>前端可以添加任意多台 allwebproxy 服务器，各自持有独立密钥，随时切换。</p>
+          </div>
+        </section>
+
+        <section class="quickstart">
+          <h2>三步开始</h2>
+          <ol class="steps">
+            <li><b>添加后端</b><span>「管理」里填地址与密钥（后端启动时会打印）。</span></li>
+            <li><b>输入网址</b><span>地址栏回车，后端生成专属 hash 并返回加密信封。</span></li>
+            <li><b>正常浏览</b><span>页面内的链接、表单、跳转都由前端接管。</span></li>
+          </ol>
+        </section>
+
+        <section class="crypto" id="cryptoSection">
+          <h2>加解密是怎么做的</h2>
+          <div class="crypto-grid">
+            <div class="crypto-step">
+              <span class="num">1</span>
+              <h4>派生会话 hash</h4>
+              <pre>hash = b64url(HMAC-SHA256(
+  secret, "awp/v1/hash" | uid | url | nonce
+)[:16])</pre>
+              <p>secret 只在后端；uid 是浏览器生成的用户标识；nonce 保证同一网址每次访问的 hash 都不同。hash 就是反代路径 <code>/p/{hash}/...</code> 的前缀，也是这次访问的能力凭证。</p>
+            </div>
+            <div class="crypto-step">
+              <span class="num">2</span>
+              <h4>派生信封密钥</h4>
+              <pre>k = HKDF-SHA256(
+  ikm  = apiKey,
+  salt = hash,
+  info = "awp/v1/envelope",
+  len  = 32)</pre>
+              <p>API key 只在浏览器与后端之间用于认证，密钥 k 每次会话独立；它从不离开前端内存，后端也只在内存里算。</p>
+            </div>
+            <div class="crypto-step">
+              <span class="num">3</span>
+              <h4>加密正文</h4>
+              <pre>ct = AES-256-GCM(k, nonce, plaintext,
+  aad = "awp/v1|hash|kind|status|ts")</pre>
+              <p>AAD 把 hash、内容类型、状态码、时间戳绑定进密文，篡改任意一项都会解密失败。</p>
+            </div>
+            <div class="crypto-step">
+              <span class="num">4</span>
+              <h4>前端解密渲染</h4>
+              <pre>{ v:1, hash, kind:"html", status:200,
+  nonce:"...", ct:"...", ts:... }</pre>
+              <p>前端用同一套纯 JS 实现（无 WebCrypto，HTTP 下也能用）解密，把 HTML 注入 iframe。图片/文件不加密，直接走 hash 路径下的静态直链。</p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <iframe id="frame" class="frame hidden"
+            sandbox="allow-scripts allow-forms allow-popups allow-modals allow-popups-to-escape-sandbox"
+            referrerpolicy="no-referrer"></iframe>
+  </main>
+
+  <section id="logPanel" class="logpanel hidden">
+    <div class="logpanel-head">
+      <span>事件日志</span>
+      <span class="spacer"></span>
+      <button class="btn ghost small" id="clearLogBtn">清空</button>
+      <button class="btn ghost small" id="closeLogBtn">收起</button>
+    </div>
+    <div id="logBody" class="logbody"></div>
+  </section>
+</div>
+
+<!-- backend manager -->
+<div class="modal hidden" id="manageModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>后端管理</h2>
+      <button class="icon-btn" data-close="manageModal">&#10005;</button>
+    </div>
+    <p class="modal-note">
+      后端就是一台运行 <code>allwebproxy</code> 的服务器。密钥由后端在启动时打印，
+      只保存在本机浏览器里，不会上传到任何地方。
+    </p>
+    <div id="backendList" class="backend-list"></div>
+    <form id="addBackendForm" class="add-form">
+      <div class="row">
+        <label>名称<input name="name" type="text" placeholder="例如 家里的服务器"></label>
+        <label>地址<input name="base" type="text" placeholder="https://proxy.example.com" required></label>
+      </div>
+      <label>密钥<input name="key" type="text" placeholder="awp_..." autocomplete="off"></label>
+      <div class="row actions">
+        <button class="btn primary" type="submit">添加后端</button>
+        <button class="btn ghost" type="button" id="useThisOriginBtn">使用当前站点</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- backend console -->
+<div class="modal hidden" id="consoleModal">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>后端控制台</h2>
+      <button class="icon-btn" data-close="consoleModal">&#10005;</button>
+    </div>
+    <p class="modal-note">
+      前端带着密钥直接调用后端的 HTTP API，并把原始响应显示在这里：
+      状态码、耗时、字节数和 JSON 都会被渲染出来。
+    </p>
+
+    <div class="console-presets">
+      <button class="btn ghost small" data-preset="health">健康检查</button>
+      <button class="btn ghost small" data-preset="info">后端信息</button>
+      <button class="btn ghost small" data-preset="sessions">会话列表</button>
+      <button class="btn ghost small" data-preset="verify">校验密钥</button>
+      <button class="btn ghost small" data-preset="session">新建会话</button>
+    </div>
+
+    <div class="console-req">
+      <select id="reqMethod">
+        <option>GET</option>
+        <option>POST</option>
+        <option>DELETE</option>
+      </select>
+      <input id="reqPath" type="text" spellcheck="false" value="/api/info">
+      <button class="btn primary" id="reqSendBtn">发送</button>
+    </div>
+    <textarea id="reqBody" class="console-body" spellcheck="false"
+      placeholder='POST/DELETE 的 JSON 请求体，例如 {"uid":"u1","url":"https://example.com"}'></textarea>
+    <div class="console-meta" id="reqMeta"></div>
+    <div class="console-out" id="reqOut"></div>
+
+    <div class="divider-label">抓取预览</div>
+    <p class="modal-note">
+      输入网址 → 后端生成会话 → 用信封模式取回文档 → 前端解密后显示摘要与前 1200 个字符。
+    </p>
+    <div class="console-req">
+      <input id="previewUrl" type="text" spellcheck="false" placeholder="https://example.com">
+      <button class="btn primary" id="previewBtn">抓取并解密</button>
+    </div>
+    <div class="console-out" id="previewOut"></div>
+  </div>
+</div>
+
+<!-- share link -->
+<div class="modal hidden" id="shareModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>创建分享链接</h2>
+      <button class="icon-btn" data-close="shareModal">&#10005;</button>
+    </div>
+    <p class="modal-note">
+      访客打开链接即可浏览这个网站及其站内跳转，不需要密钥。链接到期自动失效，也可以随时撤销；
+      访客只能访问该网站及其子域，不能拿它反代其他网址。
+    </p>
+    <label class="field">要分享的网址
+      <input id="shareTarget" type="text" spellcheck="false" placeholder="https://example.com">
+    </label>
+    <div class="share-controls">
+      <label class="field">有效期
+        <select id="shareTtl">
+          <option value="3600">1 小时</option>
+          <option value="21600">6 小时</option>
+          <option value="86400" selected>24 小时</option>
+          <option value="604800">7 天</option>
+          <option value="2592000">30 天</option>
+        </select>
+      </label>
+      <button class="btn primary" id="shareCreateBtn">生成链接</button>
+    </div>
+    <div class="share-result hidden" id="shareResult">
+      <div class="console-meta" id="shareMeta"></div>
+      <div class="console-req">
+        <input id="shareLink" type="text" spellcheck="false" readonly>
+        <button class="btn ghost" id="shareCopyBtn">复制</button>
+      </div>
+      <div class="row actions">
+        <button class="btn ghost" id="shareOpenBtn">打开</button>
+        <button class="btn danger" id="shareRevokeBtn">撤销</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- settings -->
+<div class="modal hidden" id="settingsModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>设置</h2>
+      <button class="icon-btn" data-close="settingsModal">&#10005;</button>
+    </div>
+    <label class="field">用户标识 (uid)
+      <input id="uidInput" type="text" spellcheck="false">
+    </label>
+    <p class="modal-note">同一个 uid + 同一个网址，每次访问都会得到不同的 hash；换一个 uid 就是另一个身份。</p>
+    <label class="field check">
+      <input id="trustedToggle" type="checkbox">
+      <span>同源模式（允许 iframe 访问本站存储，兼容性更好，但风险更高）</span>
+    </label>
+    <label class="field check">
+      <input id="verboseToggle" type="checkbox">
+      <span>详细日志</span>
+    </label>
+    <div class="row actions">
+      <button class="btn primary" id="saveSettingsBtn">保存</button>
+    </div>
+  </div>
+</div>
+
+<script src="/crypto.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# build output
+/tmp/
+/dist/
+*.exe
+*.test
+
+# runtime state (generated secrets, sessions)
+/state/
+*.log
+
+# editor
+.vscode/
+.idea/
