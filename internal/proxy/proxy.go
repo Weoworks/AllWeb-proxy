@@ -32,6 +32,11 @@ const (
 	HeaderAPIKey = "X-Api-Key"
 	HeaderShare  = "X-Awp-Share"
 	ModeEnvelope = "envelope"
+
+	// headerFetchDest / headerFetchMode are the browser's own labels for what a
+	// request is for; share links use them to tell a CDN subresource from a page.
+	headerFetchDest = "Sec-Fetch-Dest"
+	headerFetchMode = "Sec-Fetch-Mode"
 )
 
 type ctxKey int
@@ -268,9 +273,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !sess.AllowsHost(host) {
-			p.log.Warn("share scope blocked", "hash", hash, "host", host, "scope", sess.ShareHost)
-			p.fail(w, r, http.StatusForbidden, "share link only allows "+sess.ShareHost+" and its subdomains")
-			return
+			// A shared page still needs its third-party CDN: stylesheets, scripts,
+			// images, fonts, media segments and XHR/fetch calls may leave the
+			// scope, but a document navigation or a write may not — otherwise the
+			// link would become a general purpose proxy.
+			if !shareSubresource(r) {
+				p.log.Warn("share scope blocked", "hash", hash, "host", host, "scope", sess.ShareHost,
+					"dest", r.Header.Get(headerFetchDest), "accept", r.Header.Get("Accept"))
+				p.fail(w, r, http.StatusForbidden, "share link only allows "+sess.ShareHost+" and its subdomains")
+				return
+			}
+			p.log.Debug("share subresource allowed", "hash", hash, "host", host, "scope", sess.ShareHost)
 		}
 	}
 	knownScheme := sess.Scheme(host) != ""
@@ -844,6 +857,35 @@ func writeCORS(w http.ResponseWriter, origin string) {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", origin)
 	h.Set("Vary", "Origin")
+}
+
+// shareSubresource reports whether a request from a share visitor may leave the
+// shared host scope. A page in scope is allowed to pull its third-party
+// resources (CSS, JS, images, fonts, media segments, XHR/fetch), because almost
+// every real site needs a CDN and a strict host scope would break it. Page
+// navigations and writes stay inside the scope, so a share link never becomes a
+// general purpose proxy.
+//
+// The browser labels every request, and that label is the only signal we need;
+// clients that send no hints at all are treated as navigations (refused).
+func shareSubresource(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get(headerFetchMode)), "navigate") {
+		return false
+	}
+	if dest := strings.ToLower(strings.TrimSpace(r.Header.Get(headerFetchDest))); dest != "" {
+		switch dest {
+		case "document", "iframe", "frame", "embed", "object", "fencedframe", "webidentity":
+			return false
+		}
+		return true
+	}
+	// No Sec-Fetch-Dest at all: browsers always send it (Chrome 76+, Safari 16.4+),
+	// so an unlabelled request is a script or a probe, not a page asset. Refuse it
+	// rather than guess from Accept, which every Node/curl client sets to "*/*".
+	return false
 }
 
 func (p *Proxy) fail(w http.ResponseWriter, r *http.Request, status int, msg string) {

@@ -425,6 +425,16 @@ async function main() {
     const outsideText = await outsideRes.text();
     check('share link refuses another host', outsideRes.status === 403 && outsideText.indexOf('only allows') > 0, 'status ' + outsideRes.status);
 
+    const subRes = await fetch(base + '/p/' + share.hash + '/' + hostB + '/other', {
+      headers: { 'X-Awp-Uid': UID, 'Sec-Fetch-Dest': 'script', Accept: '*/*' }
+    });
+    check('share link lets cdn subresources through', subRes.status === 200, 'status ' + subRes.status);
+
+    const docRes = await fetch(base + '/p/' + share.hash + '/' + hostB + '/other', {
+      headers: { 'X-Awp-Uid': UID, 'Sec-Fetch-Dest': 'document', Accept: 'text/html' }
+    });
+    check('share link still refuses documents from another host', docRes.status === 403, 'status ' + docRes.status);
+
     const revokeRes = await fetch(base + '/api/share/' + share.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
     check('share link revoked', revokeRes.status === 200, 'status ' + revokeRes.status);
     const afterRevoke = await fetch(share.link);
