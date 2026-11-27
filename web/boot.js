@@ -280,6 +280,43 @@
     }
   }
 
+  /* ---------- element URLs ----------
+   *
+   * A script can build an <iframe> or <img> and assign .src directly. The backend
+   * never sees that URL, and the worker never sees a navigation into another
+   * origin (reCAPTCHA's anchor frame is exactly that case). Mapping the property
+   * setters keeps those loads inside the proxy as well.
+   */
+  if (direct) {
+    [
+      [window.HTMLIFrameElement, "src"],
+      [window.HTMLFrameElement, "src"],
+      [window.HTMLScriptElement, "src"],
+      [window.HTMLImageElement, "src"],
+      [window.HTMLLinkElement, "href"],
+      [window.HTMLMediaElement, "src"],
+      [window.HTMLSourceElement, "src"],
+      [window.HTMLTrackElement, "src"]
+    ].forEach(function (pair) {
+      var ctor = pair[0];
+      var prop = pair[1];
+      if (!ctor || !ctor.prototype) { return; }
+      var desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+      if (!desc || typeof desc.set !== "function" || !desc.configurable) { return; }
+      Object.defineProperty(ctor.prototype, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: desc.get,
+        set: function (value) {
+          if (value === null || value === undefined || value === "") { desc.set.call(this, value); return; }
+          var mapped = value;
+          try { mapped = mapURL(value); } catch (e) { mapped = value; }
+          desc.set.call(this, mapped);
+        }
+      });
+    });
+  }
+
   /* ---------- history ---------- */
   ['pushState', 'replaceState'].forEach(function (name) {
     var orig = history[name];
@@ -444,7 +481,7 @@
       var parts = proxyPrefix.split('/');
       var hash = parts[2] || '';
       if (!hash) { return; }
-      ctrl.postMessage({ type: 'awp-target', hash: hash, host: selfHost });
+      ctrl.postMessage({ type: 'awp-target', hash: hash, host: selfHost, all: proxyAll });
     } catch (e) {}
   }
 

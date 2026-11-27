@@ -343,6 +343,12 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 按 `clientId` 记在 Cache API 里（`awp-targets`），所以刷新之后仍然有效。外壳自己的资源
 （`/`、`/app.js`、`/sw.js`、`/api/*`、`/_awp/*`、`/s/{分享令牌}`）在保留名单里，不会被映射。
 
+- 元素级兜底：`boot.js` 还改写了 `HTMLIFrameElement` / `HTMLScriptElement` /
+  `HTMLImageElement` / `HTMLLinkElement` / `HTMLMediaElement` / `HTMLSourceElement` 的
+  `src`（以及 `HTMLLinkElement.href`）setter。脚本先 `createElement` 再赋值的那种 URL
+  后端看不到、Worker 也拦不住（跨站导航不经过本源的 Worker），比如 reCAPTCHA 的
+  anchor 框架；改 setter 之后它也会被映射进 `/p/`。`blob:` / `data:` 原样保留。
+
 两个前提：
 
 - Service Worker 只在**安全上下文**里可用：HTTPS（自签证书要先信任）或 `localhost`。
@@ -509,6 +515,10 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
   重新加载），不要直接按 F5。
 - **第三方资源代理很吃带宽**：默认开启，视频站点会把分片流量全部压到服务器上
   （128M 小机器内存没问题，流量要自己盯）；只想要 HTML 就走代理时关掉这个开关。
+- **reCAPTCHA 这类组件会报「网站密钥的网域无效」**：验证码脚本现在能完整加载（连
+  `www.gstatic.com` 的依赖都经代理取回），但 reCAPTCHA 会把 iframe 的 origin 和密钥
+  注册的域名比对，而代理页面的 origin 是代理自己的域名，所以它拒绝工作。这是 Google 侧的
+  域名校验，反向代理无法绕过；需要验证码的站点只能先直连。
 - **WebSocket 是裸隧道**：握手与之后的字节双向透传，代理不解析帧、不做压缩协商。
   Origin 会被改写成上游地址，Cookie 从服务端 jar 取。页面里的 `new WebSocket()`
   依赖注入的 boot 脚本改写，所以在 boot 执行**之前**就建立的连接会直连失败。

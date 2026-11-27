@@ -23,6 +23,10 @@
  */
 'use strict';
 
+// SW_VERSION is echoed back to a page that asks (see the awp-version message),
+// which is the only reliable way to tell which build the browser is running.
+var SW_VERSION = '2026-11-28-cross';
+
 var ORIGIN = self.location.origin;
 var TARGET_CACHE = 'awp-targets';
 var TARGET_KEY = '/__awp/target/';
@@ -81,6 +85,11 @@ function targetOf(rawURL) {
 // referrer and its client (widget iframes, documents created by document.write)
 // still maps into the right proxy space instead of hitting the shell.
 var lastTarget = null;
+
+// allOn mirrors the page's "third-party traffic goes through the proxy" setting.
+// A target learned from a referrer carries no flag of its own, so this global is
+// the fallback that keeps CDN and widget requests flowing through the proxy.
+var allOn = true;
 
 function remember(target) {
   if (target && target.hash && target.host) { lastTarget = target; }
@@ -162,6 +171,22 @@ function relay(req, mapped) {
   });
 }
 
+// handleForeign maps a cross-site request into the session's proxy space. This
+// is the only path for assets the page assembles at runtime and the backend
+// never sees: widget iframes (reCAPTCHA), CDN modules, media hosts.
+function handleForeign(event, req, url) {
+  return resolveTarget(event, req).then(function (target) {
+    if (!target) { return fetch(req); }
+    var allow = target.all === undefined ? allOn : target.all !== false;
+    if (!allow) { return fetch(req); }
+    var mapped = ORIGIN + '/p/' + target.hash + '/' + url.host + url.pathname + url.search;
+    if (req.mode === 'navigate' && req.method === 'GET') {
+      return Response.redirect(mapped, 302);
+    }
+    return relay(req, mapped);
+  }).catch(function () { return fetch(req); });
+}
+
 function handle(event, req, url, allowFallback) {
   return resolveTarget(event, req).then(function (target) {
     if (!target && allowFallback) { target = lastTarget; }
@@ -185,11 +210,19 @@ self.addEventListener('activate', function (event) {
 
 self.addEventListener('message', function (event) {
   var data = event.data;
+  if (data && data.type === 'awp-version') {
+    if (event.source && event.source.postMessage) {
+      event.source.postMessage({ type: 'awp-version', v: SW_VERSION });
+    }
+    return;
+  }
   if (!data || data.type !== 'awp-target') { return; }
   var id = event.source && event.source.id;
   if (!id) { return; }
-  remember({ hash: String(data.hash || ''), host: String(data.host || '') });
-  event.waitUntil(storeTarget(id, { hash: String(data.hash || ''), host: String(data.host || '') }));
+  var target = { hash: String(data.hash || ''), host: String(data.host || ''), all: data.all !== false };
+  allOn = target.all;
+  remember(target);
+  event.waitUntil(storeTarget(id, target));
 });
 
 self.addEventListener('fetch', function (event) {
@@ -197,8 +230,14 @@ self.addEventListener('fetch', function (event) {
   if (req.method === 'OPTIONS') { return; }
   var url;
   try { url = new URL(req.url); } catch (e) { return; }
-  if (url.origin !== ORIGIN) { return; }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') { return; }
+  // A request for another site (CDN, media host, widget) still has to reach the
+  // user when their own network cannot reach it, so with proxyAll on it is
+  // routed into the same session; the shell's own same-origin handling follows.
+  if (url.origin !== ORIGIN) {
+    event.respondWith(handleForeign(event, req, url));
+    return;
+  }
   // Any request that still carries a /p/ path teaches this worker which session
   // the surrounding documents belong to.
   var known = targetOf(url.href);
