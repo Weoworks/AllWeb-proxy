@@ -144,7 +144,16 @@ func run() error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	// Long-lived proxied connections (SSE, websockets, stalled downloads) can
+	// outlive the grace period. That is not a startup failure: log it, force the
+	// remaining connections closed and exit cleanly, otherwise process
+	// supervisors (OpenRC) record a crash and leave a stale pidfile behind.
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Warn("shutdown grace period expired, closing connections", "err", err.Error())
+		_ = srv.Close()
+	}
+	log.Info("stopped")
+	return nil
 }
 
 // setupTLS resolves the certificate the server should use. Empty strings mean

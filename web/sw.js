@@ -136,9 +136,10 @@ function readTarget(id) {
 
 // resolveTarget finds which session a stray request belongs to, strongest
 // evidence first: the client that issued it, its referrer, its own URL.
-function resolveTarget(event, req) {
+function resolveTarget(event, req, skipClient) {
   var cid = event.clientId || event.resultingClientId || '';
-  return readTarget(cid).then(function (known) {
+  var known0 = skipClient ? Promise.resolve(null) : readTarget(cid);
+  return known0.then(function (known) {
     if (known) { return remember(known); }
     var byRef = targetOf(req.referrer);
     if (byRef) { return remember(byRef); }
@@ -187,8 +188,8 @@ function handleForeign(event, req, url) {
   }).catch(function () { return fetch(req); });
 }
 
-function handle(event, req, url, allowFallback) {
-  return resolveTarget(event, req).then(function (target) {
+function handle(event, req, url, allowFallback, skipClient) {
+  return resolveTarget(event, req, skipClient).then(function (target) {
     if (!target && allowFallback) { target = lastTarget; }
     if (!target) { return fetch(req); }
     var mapped = ORIGIN + '/p/' + target.hash + '/' + target.host + url.pathname + url.search;
@@ -249,7 +250,9 @@ self.addEventListener('fetch', function (event) {
     (url.pathname === '/' || url.pathname === '/index.html');
   if (isReserved(url.pathname)) {
     if (!navRoot) { return; }
-    event.respondWith(handle(event, req, url, false));
+    // Opening the shell in a tab that already browsed a site must not be pulled
+    // back into that site, so the client cache is skipped for this one request.
+    event.respondWith(handle(event, req, url, false, true));
     return;
   }
   event.respondWith(handle(event, req, url, true));
