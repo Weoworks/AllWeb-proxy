@@ -37,6 +37,7 @@ type Server struct {
 	// revoked and reaped; reaper holds the automatic clean up settings.
 	shareStore *share.Store
 	reaper     *share.Reaper
+	guest      *share.GuestSettings
 }
 
 // New builds the API server.
@@ -57,6 +58,7 @@ func New(cfg *config.Config, store *session.Store, p *proxy.Proxy, log *logx.Log
 		cookieBank: share.NewCookieBank(stateFile("share-cookies.json")),
 		shareStore: share.NewStore(stateFile("shares.json")),
 		reaper:     share.NewReaper(stateFile("reaper.json")),
+		guest:      share.NewGuestSettings(stateFile("guest.json")),
 	}
 }
 
@@ -67,6 +69,10 @@ func New(cfg *config.Config, store *session.Store, p *proxy.Proxy, log *logx.Log
 // the backend it talks to, and every call carries an X-Api-Key header, so the
 // browser sends a preflight first.
 func (s *Server) Register(mux *http.ServeMux) {
+	// The proxy needs the live policy, so hand it a callback rather than a copy.
+	if s.proxy != nil && s.guest != nil {
+		s.proxy.SetGuestPolicy(func() bool { return s.guest.Get().Enabled })
+	}
 	inner := http.NewServeMux()
 	inner.HandleFunc("GET /api/health", s.handleHealth)
 	inner.HandleFunc("GET /api/info", s.authed(s.handleInfo))
@@ -91,6 +97,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 	inner.HandleFunc("DELETE /api/shares/{id}", s.authed(s.handleDeleteOwnShare))
 	inner.HandleFunc("GET /api/admin/shares", s.admin(s.handleAdminListShares))
 	inner.HandleFunc("DELETE /api/admin/shares/{id}", s.admin(s.handleAdminDeleteShare))
+	inner.HandleFunc("GET /api/admin/guest", s.admin(s.handleGetGuestPolicy))
+	inner.HandleFunc("PUT /api/admin/guest", s.admin(s.handlePutGuestPolicy))
+	inner.HandleFunc("GET /api/share/{token}/cookies", s.handleShareCookies)
+	inner.HandleFunc("PUT /api/share/{token}/cookies", s.handleShareCookies)
 	inner.HandleFunc("GET /api/admin/reaper", s.admin(s.handleGetReaper))
 	inner.HandleFunc("PUT /api/admin/reaper", s.admin(s.handlePutReaper))
 	inner.HandleFunc("POST /api/admin/reap", s.admin(s.handleReapNow))
@@ -634,6 +644,8 @@ func (s *Server) shareInfo(r *http.Request, g *share.Grant, sess *session.Sessio
 		"expiresAt": g.Exp,
 		"never":     g.NeverExpires(),
 		"cookies":   g.Cookie,
+		"shareId":   share.ID(token),
+		"guest":     s.guest.Get().Enabled,
 		"link":      s.shareLink(r, token),
 		"share": map[string]any{
 			"token":     token,

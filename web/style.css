@@ -655,3 +655,5 @@ body.is-share .share-hud { display: inline-flex; }
 .share-custom {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  margin-top: -4px;\n  margin-bottom: 6px;\n}\n\n.share-custom.hidden { display: none; }\n\n.share-custom input { width: 110px; }\n
 
 .reaper-box {\n  margin-top: 10px;\n  padding: 10px 12px;\n  border: 1px solid rgba(255, 255, 255, 0.12);\n  border-radius: 10px;\n}\n\n.reaper-box.hidden { display: none; }\n\n.reaper-box .share-controls { flex-wrap: wrap; }\n\n.reaper-box .field { font-size: 12px; }\n
+
+.share-hud-btn {\n  margin-left: 8px;\n  padding: 2px 8px;\n  font-size: 11px;\n  border-radius: 999px;\n  border: 1px solid rgba(255, 255, 255, 0.25);\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n}\n\n.share-hud-btn:hover { background: rgba(255, 255, 255, 0.12); }\n

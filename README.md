@@ -448,6 +448,8 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 | GET | `/api/sessions` | 当前 uid 的会话列表 |
 | GET | `/api/shares?uid=` | 该用户创建的分享链接（含最近访问与访问次数） |
 | DELETE | `/api/shares/{id}` | 按 id 撤销自己创建的链接 |
+| GET/PUT | `/api/admin/guest` | 访客自由度开关（默认开，`X-Admin-Key`） |
+| GET/PUT | `/api/share/{token}/cookies` | 访客用链接密钥读写目标站点的 Cookie |
 | GET | `/api/admin/shares` | 全部分享链接（`X-Admin-Key`） |
 | DELETE | `/api/admin/shares/{id}` | 删除任意链接（`X-Admin-Key`） |
 | GET/PUT | `/api/admin/reaper` | 自动清理的开关与参数（`X-Admin-Key`） |
@@ -650,6 +652,45 @@ curl -sk -X PUT https://host:38080/api/admin/reaper \
   -H "X-Admin-Key: $AWP_ADMIN_KEY" -H "Content-Type: application/json" \
   -d '{"enabled":true,"idleDays":30,"minRemainingDays":60}'
 ```
+## 分享模式下的访客
+
+### 访客有自己的身份
+
+打开分享链接的人不是分享者：链接里的 `uid` 属于分享者，访客的 `uid` 存在他自己浏览器里，
+每个请求都用 `X-Awp-Uid` 带过去。服务端在共享会话上**接受任意访客 uid**（非分享会话仍然
+严格比对，不符就 403），并把见过的访客记在会话里（最多 32 个），管理员在分享列表里能看到
+「访客」一列。
+
+### 访客自己的 Cookie 副本
+
+访客在分享模式下也能用顶栏那个 Cookie 面板（分享视图里是右下角 HUD 上的「Cookie」按钮）。
+副本存在访客自己的浏览器里，密钥由**链接密钥**派生，所以：
+
+- 换设备、换浏览器都带不走，别人也读不到；
+- 存在 `awp.cookies.share.<分享 id>` 下，**链接失效（撤销 / 过期 / 被清理）时一起失效**；
+- 每次页面加载后前端会把站点当前的 Cookie 拉回本地存一份，下次打开同一个链接先推回会话。
+
+访客侧的接口用链接密钥鉴权，不需要 API key：
+
+| 接口 | 凭据 |
+| --- | --- |
+| `GET /api/share/{token}/cookies` | `X-Awp-Share: <链接密钥>` |
+| `PUT /api/share/{token}/cookies` | 同上，body `{cookies:[…]}` |
+
+### 管理员开关：访客自由度
+
+`GET/PUT /api/admin/guest`，body `{"enabled":true|false}`，**默认开启**。开的时候访客可以：
+
+1. **离开分享的站点**去读别的页面（GET/HEAD 放行，写请求仍然锁在分享范围内）；
+2. 在**自己的浏览器**里保存目标站点产生的 Cookie；
+3. 换一条指向**同一个站点**的分享链接时**接续**这些 Cookie（存的是按站点、按设备加密的一份副本，
+   密钥是浏览器自己的随机 `awp.deviceSecret`）。
+
+关掉之后：访客只能看分享的站点，Cookie 只存在 `awp.cookies.share.<链接 id>` 里，链接一失效就
+连同浏览器里的那份一起清掉。
+
+注意：分享会话的 Cookie jar 在服务端是**这一条链接共享**的——同一链接的访客互相可见，
+这是"链接即能力"的必然结果。要隔离请给每个人单独生成链接。
 ## 沙箱模式为什么会白屏
 
 加密（沙箱）模式下页面来自 `iframe[srcdoc]`，它是一个**不透明源**：`localStorage`、

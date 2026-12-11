@@ -51,6 +51,7 @@ type shareView struct {
 	IdleDays float64 `json:"idleDays"`
 	Hits     int64   `json:"hits"`
 	Cookies  bool    `json:"cookies"`
+	Visitors int     `json:"visitors"`
 	Link     string  `json:"link,omitempty"`
 }
 
@@ -63,6 +64,13 @@ func (s *Server) viewOf(r *http.Request, rec share.Record, withToken bool) share
 		LastSeen: rec.LastSeen,
 		IdleDays: float64(int64(rec.IdleFor(now).Hours()/24*10)) / 10,
 		Hits:     rec.Hits, Cookies: rec.Cookies,
+	}
+	// Visitors live on the session, so resolve the link back to it.
+	if g, err := share.Parse([]byte(s.cfg.Secret), rec.Token); err == nil {
+		hash := secure.SessionHash([]byte(s.cfg.Secret), g.UID, g.URL, g.Nonce)
+		if sess := s.store.Peek(hash); sess != nil {
+			v.Visitors = sess.VisitorCount()
+		}
 	}
 	if withToken && rec.Token != "" {
 		v.Link = s.shareLink(r, rec.Token)

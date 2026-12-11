@@ -399,6 +399,9 @@ async function main() {
     check('file scheme rejected', fileUrl.status === 400 || fileUrl.status === 403, 'status ' + fileUrl.status);
 
     console.log('== share links ==');
+    const guestDefault = await (await fetch(base + '/api/admin/guest', { headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('guest freedom is on by default', guestDefault.enabled === true, JSON.stringify(guestDefault).slice(0, 120));
+
     const shareRes = await fetch(base + '/api/share', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
@@ -423,6 +426,11 @@ async function main() {
     const noShareRes = await fetch(share.entry, { headers: { 'X-Awp-Mode': 'envelope', 'X-Awp-Uid': UID } });
     check('share envelope without the link secret is refused', noShareRes.status === 401, 'status ' + noShareRes.status);
 
+    // Lock guests in before testing the strict scope.
+    await fetch(base + '/api/admin/guest', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: false })
+    });
     const outsideRes = await fetch(base + '/p/' + share.hash + '/' + hostB + '/other', { headers: { 'X-Awp-Uid': UID } });
     const outsideText = await outsideRes.text();
     check('share link refuses another host', outsideRes.status === 403 && outsideText.indexOf('only allows') > 0, 'status ' + outsideRes.status);
@@ -432,10 +440,16 @@ async function main() {
     });
     check('share link lets cdn subresources through', subRes.status === 200, 'status ' + subRes.status);
 
+    // Guests may leave the link only while the admin policy allows it.
+    await fetch(base + '/api/admin/guest', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: false })
+    });
     const docRes = await fetch(base + '/p/' + share.hash + '/' + hostB + '/other', {
       headers: { 'X-Awp-Uid': UID, 'Sec-Fetch-Dest': 'document', Accept: 'text/html' }
     });
-    check('share link still refuses documents from another host', docRes.status === 403, 'status ' + docRes.status);
+    check('share link refuses documents from another host when guests are locked in',
+      docRes.status === 403, 'status ' + docRes.status);
 
     const revokeRes = await fetch(base + '/api/share/' + share.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
     check('share link revoked', revokeRes.status === 200, 'status ' + revokeRes.status);
@@ -529,6 +543,53 @@ async function main() {
       'status ' + foreverEntry.status);
     await fetch(base + '/api/share/' + forever.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
     check('unlimited share can still be revoked', (await fetch(forever.link)).status === 410, 'revoke failed');
+    console.log('== guests ==');
+    const guestOff = await (await fetch(base + '/api/admin/guest', { headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('guest policy reflects the admin switch', guestOff.enabled === false, JSON.stringify(guestOff).slice(0, 80));
+
+    await fetch(base + '/api/admin/guest', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: true })
+    });
+    // A fresh link: the one from the share section was revoked on purpose.
+    const share2 = await (await fetch(base + '/api/share', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 3600 })
+    })).json();
+    const escapeRes = await fetch(base + '/p/' + share2.hash + '/' + hostB + '/other', {
+      headers: { 'X-Awp-Uid': 'visitor-1', 'Sec-Fetch-Dest': 'document', Accept: 'text/html' }
+    });
+    const escapeText = escapeRes.status === 200 ? await escapeRes.text() : '';
+    check('guests may leave the link when allowed', escapeRes.status === 200 && escapeText.indexOf('other host page') >= 0,
+      'status ' + escapeRes.status);
+
+    const writeRes = await fetch(base + '/p/' + share2.hash + '/' + hostB + '/other', {
+      method: 'POST', headers: { 'X-Awp-Uid': 'visitor-1', 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'a=1'
+    });
+    check('guests still cannot write outside the scope', writeRes.status === 403, 'status ' + writeRes.status);
+
+    const visitorUid = await fetch(base + '/p/' + share2.hash + '/' + hostA + '/', {
+      headers: { 'X-Awp-Uid': 'visitor-2' }
+    });
+    check('a visitor uid does not break the shared session', visitorUid.status === 200, 'status ' + visitorUid.status);
+
+    const shareCkNoAuth = await fetch(base + '/api/share/' + share2.token + '/cookies');
+    check('share cookie api needs the link secret', shareCkNoAuth.status === 403, 'status ' + shareCkNoAuth.status);
+    const shareCkPut = await fetch(base + '/api/share/' + share2.token + '/cookies', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Awp-Share': share2.share.secret },
+      body: JSON.stringify({ cookies: [{ name: 'guest', value: 'kept', domain: hostA.split(':')[0], path: '/' }] })
+    });
+    check('visitor can store cookies through the link', shareCkPut.status === 200, 'status ' + shareCkPut.status);
+    const shareCkGet = await (await fetch(base + '/api/share/' + share2.token + '/cookies', {
+      headers: { 'X-Awp-Share': share2.share.secret }
+    })).json();
+    check('visitor can read those cookies back', (shareCkGet.cookies || []).some(function (c) { return c.name === 'guest'; }),
+      JSON.stringify(shareCkGet).slice(0, 140));
+    const guestEcho = await fetch(base + '/p/' + share2.hash + '/' + hostA + '/echo-cookie', {
+      headers: { 'X-Awp-Uid': 'visitor-2' }
+    });
+    const guestEchoText = await guestEcho.text();
+    check('the stored cookie reaches upstream', guestEchoText.indexOf('guest=kept') >= 0, guestEchoText.slice(0, 120));
     console.log('== plugins ==');
     const pluginRes = await fetch(base + '/_awp/plugins.js');
     const pluginText = await pluginRes.text();

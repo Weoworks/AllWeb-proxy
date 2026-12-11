@@ -113,7 +113,16 @@ type Proxy struct {
 	client *http.Client
 	guard  *netguard.Guard
 	log    *logx.Logger
+	// guestAllowed reports whether share visitors may read outside the shared
+	// host. The admin owns this switch, so it is a callback, not a copy.
+	guestAllowed func() bool
 }
+
+// SetGuestPolicy installs the callback that decides whether share visitors may
+// navigate away from the shared host.
+func (p *Proxy) SetGuestPolicy(fn func() bool) { p.guestAllowed = fn }
+
+func (p *Proxy) guestOn() bool { return p.guestAllowed != nil && p.guestAllowed() }
 
 // New builds the proxy and its upstream HTTP client.
 func New(cfg *config.Config, store *session.Store, log *logx.Logger) *Proxy {
@@ -274,8 +283,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if uid := strings.TrimSpace(r.Header.Get(HeaderUID)); uid != "" && sess.UID != "" && uid != sess.UID {
-		p.fail(w, r, http.StatusForbidden, "uid mismatch")
-		return
+		// A share link is opened by many people: the session belongs to the
+		// sharer, so a visitor's own uid is recorded instead of being refused.
+		if sess.Shared {
+			sess.NoteVisitor(uid)
+		} else {
+			p.fail(w, r, http.StatusForbidden, "uid mismatch")
+			return
+		}
 	}
 	if p.cfg.StrictHosts && !sess.KnowsHost(host) {
 		p.fail(w, r, http.StatusForbidden, "host not allowed in this session")
@@ -295,7 +310,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// images, fonts, media segments and XHR/fetch calls may leave the
 			// scope, but a document navigation or a write may not — otherwise the
 			// link would become a general purpose proxy.
-			if !shareSubresource(r) {
+			// When the admin allows guests to leave the link, any read is fine;
+			// writes stay inside the shared scope either way.
+			read := r.Method == http.MethodGet || r.Method == http.MethodHead
+			if !shareSubresource(r) && !(read && p.guestOn()) {
 				p.log.Warn("share scope blocked", "hash", hash, "host", host, "scope", sess.ShareHost,
 					"dest", r.Header.Get(headerFetchDest), "accept", r.Header.Get("Accept"))
 				p.fail(w, r, http.StatusForbidden, "share link only allows "+sess.ShareHost+" and its subdomains")

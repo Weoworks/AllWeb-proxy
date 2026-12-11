@@ -75,6 +75,25 @@ func get(t *testing.T, url string, hdr map[string]string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
+func postForm(t *testing.T, url string, hdr map[string]string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest("POST", url, strings.NewReader("a=1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
 func TestShareLink(t *testing.T) {
 	up := newUpstream(t)
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -143,16 +162,23 @@ func TestShareLink(t *testing.T) {
 		t.Fatalf("share envelope without token returned %d, want 401", code)
 	}
 
-	// The shared site is reachable, any other host is not.
+	// Writing outside the shared host stays refused even when guests may browse.
 	sub := strings.TrimPrefix(other.URL, "http://")
-	code, body = get(t, srv.URL+"/p/"+sh.Hash+"/"+sub+"/", map[string]string{
+	code, body = postForm(t, srv.URL+"/p/"+sh.Hash+"/"+sub+"/", map[string]string{
 		proxy.HeaderUID: testUID,
 	})
 	if code != http.StatusForbidden {
-		t.Fatalf("cross host request returned %d, want 403: %s", code, body)
+		t.Fatalf("cross host write returned %d, want 403: %s", code, body)
 	}
 	if !strings.Contains(body, "only allows") {
 		t.Fatalf("cross host refusal does not explain the scope: %s", body)
+	}
+	// Reading another host is allowed: the guest policy is on by default.
+	code, body = get(t, srv.URL+"/p/"+sh.Hash+"/"+sub+"/", map[string]string{
+		proxy.HeaderUID: testUID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("cross host read returned %d, want 200 with guest freedom on: %s", code, body)
 	}
 }
 

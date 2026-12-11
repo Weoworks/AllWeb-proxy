@@ -66,8 +66,9 @@
       'consoleBtn', 'cookieBtn', 'cookieModal', 'cookieMeta', 'cookieTable', 'cookieRefreshBtn',
       'cookiePullVaultBtn', 'cookieExportBtn', 'cookieClearBtn', 'cookieIO', 'cookieImportBtn',
       'shareCookies', 'shareCustom', 'shareCustomValue', 'shareCustomUnit', 'scriptsBtn',
-      'shareMine', 'shareRefreshBtn', 'adminKey', 'adminLoadBtn', 'adminShares',
-      'reaperBox', 'reaperEnabled', 'reaperIdle', 'reaperRemain', 'reaperSaveBtn', 'reaperRunBtn', 'reaperMeta', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
+      'shareHudCookie', 'shareMine', 'shareRefreshBtn', 'adminKey', 'adminLoadBtn', 'adminShares',
+      'reaperBox', 'reaperEnabled', 'reaperIdle', 'reaperRemain', 'reaperSaveBtn', 'reaperRunBtn', 'reaperMeta',
+      'guestBox', 'guestEnabled', 'guestMeta', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
       'scriptInstalled', 'scriptCatalog', 'scriptCatalogBtn',
       'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
@@ -629,7 +630,25 @@
 
   // onFrameLoad keeps the address bar and history in sync with the document the
   // browser just loaded inside the iframe.
+  // syncShareCookies pulls the site's current cookies back into the visitor's
+  // browser after a page load, so the next visit can restore them.
+  var lastShareSync = 0;
+  function syncShareCookies() {
+    if (!state.share || !state.session) { return; }
+    var now = Date.now();
+    if (now - lastShareSync < 4000) { return; }
+    lastShareSync = now;
+    var host = String(state.share.host || '');
+    try {
+      if (state.current && state.current.upstream) { host = new URL(state.current.upstream).host; }
+    } catch (e) {}
+    cookiesOf(state.session.hash).then(function (res) {
+      if (res && res.cookies) { vaultRemember(activeBackend(), host, res.cookies); }
+    }).catch(function () {});
+  }
+
   function onFrameLoad() {
+    syncShareCookies();
     if (!state.directActive) { return; }
     clearTimeout(state.loadTimer);
     var win = null;
@@ -678,6 +697,13 @@
     opts = opts || {};
     var be = activeBackend();
     if (!be) { return Promise.reject(new Error('没有可用的后端')); }
+    if (state.share && state.session) {
+      // Hand the site whatever this browser already kept for it (per link, or
+      // per host when the admin allows carrying cookies between links).
+      var upHost = "";
+      try { upHost = new URL(proxyUrl).pathname.split('/')[3] || ""; } catch (e) {}
+      pushVaultCookies(state.session.hash, upHost || state.share.host);
+    }
     if (useDirect()) {
       var be = activeBackend();
       return ensureServiceWorker(be).then(function () {
@@ -1038,9 +1064,13 @@
       secret: s.secret || "",
       expiresAt: s.expiresAt || 0,
       host: s.host || "",
-      url: s.url || ""
+      url: s.url || "",
+      // The link owner is not the visitor: keep the visitor's own uid (already
+      // in localStorage) and remember the owner separately for display only.
+      ownerUid: payload.uid || "",
+      id: payload.shareId || "",
+      guest: payload.guest !== false
     };
-    state.uid = payload.uid || "";
     state.session = { hash: payload.hash, proxyBase: payload.proxyBase, share: true };
     // One synthetic backend keeps the rest of the shell unchanged; nothing is
     // written to localStorage, so the visitor keeps their own backends.
@@ -1054,13 +1084,16 @@
     if (el.shareBanner && el.shareBannerText) {
       el.shareBanner.hidden = false;
       el.shareBannerText.textContent = "只可访问 " + state.share.host +
-        " 及其子域 · 有效期至 " + shareExpiryText(state.share.expiresAt);
+        " 及其子域 · 有效期至 " + shareExpiryText(state.share.expiresAt) +
+        (state.share.guest ? " · 可离开本站点" : "");
     }
     if (el.shareHud) {
       el.shareHud.title = "只可访问 " + state.share.host + " 及其子域 · 有效期至 " +
         shareExpiryText(state.share.expiresAt);
     }
     updateShareHud();
+    // Seed the shared session with what this browser already kept for the site.
+    pushVaultCookies(payload.hash, state.share.host);
     if (el.uidInput) { el.uidInput.disabled = true; }
     hideWelcome();
     setBadges(payload.hash, "分享模式");
@@ -1318,6 +1351,7 @@
     adminFetch('GET', '/api/admin/shares').then(function (res) {
       renderShareRows(el.adminShares, res.shares || [], 'admin');
       el.reaperBox.classList.remove('hidden');
+      loadGuestPolicy();
       if (res.reaper) {
         el.reaperEnabled.checked = res.reaper.enabled !== false;
         el.reaperIdle.value = res.reaper.idleDays;
@@ -1328,6 +1362,24 @@
     }).catch(function (err) {
       el.adminShares.innerHTML = '<div class="console-meta">' + escapeHtml(err.message) + '</div>';
     });
+  }
+
+  function loadGuestPolicy() {
+    adminFetch('GET', '/api/admin/guest').then(function (res) {
+      el.guestBox.classList.remove('hidden');
+      el.guestEnabled.checked = res.enabled !== false;
+      el.guestMeta.textContent = res.enabled
+        ? '当前：开启。游客可以离开本站点、保存 Cookie，并在换链接时接续。'
+        : '当前：关闭。游客只能看分享的站点，Cookie 只在本链接内有效。';
+    }).catch(function (err) {
+      el.guestMeta.textContent = '读取失败：' + err.message;
+    });
+  }
+
+  function saveGuestPolicy() {
+    adminFetch('PUT', '/api/admin/guest', { enabled: el.guestEnabled.checked }).then(function (res) {
+      el.guestMeta.textContent = res.enabled ? '已开启游客权限' : '已关闭游客权限';
+    }).catch(function (err) { el.guestMeta.textContent = '保存失败：' + err.message; });
   }
 
   function deleteShareRow(id, admin) {
@@ -1651,39 +1703,130 @@
 
   var VAULT_INFO = 'awp/v1/cookie-vault';
 
-  function vaultKey(be) {
-    return AWP.hkdf(AWP.utf8(String((be && be.key) || '')), AWP.utf8(VAULT_INFO), VAULT_INFO, 32);
+  // A share visitor has no API key, so the link secret is the vault key
+  // material. The slot is per link, which is what makes the copy die with the
+  // link instead of lingering in the visitor's browser.
+  function vaultSecret(be) {
+    if (state.share) { return String(state.share.secret || ''); }
+    return String((be && be.key) || '');
   }
 
-  function vaultLoad(be) {
-    if (!be || !be.key || !be.id) { return {}; }
+  function vaultSlot() {
+    if (state.share) { return 'share.' + String(state.share.id || 'link'); }
+    var be = activeBackend();
+    return be && be.id ? be.id : '';
+  }
+
+  function vaultKeyFor(secret) {
+    return AWP.hkdf(AWP.utf8(secret), AWP.utf8(VAULT_INFO), VAULT_INFO, 32);
+  }
+
+  function vaultRead(slot, secret) {
+    if (!slot || !secret) { return {}; }
     try {
-      var raw = localStorage.getItem('awp.cookies.' + be.id);
+      var raw = localStorage.getItem('awp.cookies.' + slot);
       if (!raw) { return {}; }
       var parts = raw.split('.');
-      var pt = AWP.gcmDecrypt(vaultKey(be), AWP.b64uDecode(parts[0]), AWP.b64uDecode(parts[1]), AWP.utf8(VAULT_INFO));
+      var pt = AWP.gcmDecrypt(vaultKeyFor(secret), AWP.b64uDecode(parts[0]), AWP.b64uDecode(parts[1]), AWP.utf8(VAULT_INFO));
       return JSON.parse(AWP.fromUtf8(pt)) || {};
     } catch (e) { return {}; }
   }
 
-  function vaultSave(be, vault) {
-    if (!be || !be.key || !be.id) { return; }
+  function vaultWrite(slot, secret, data) {
+    if (!slot || !secret) { return; }
     try {
-      var sealed = AWP.gcmEncrypt(vaultKey(be), AWP.utf8(JSON.stringify(vault)), AWP.utf8(VAULT_INFO));
-      localStorage.setItem('awp.cookies.' + be.id,
+      var sealed = AWP.gcmEncrypt(vaultKeyFor(secret), AWP.utf8(JSON.stringify(data)), AWP.utf8(VAULT_INFO));
+      localStorage.setItem('awp.cookies.' + slot,
         AWP.b64uEncode(sealed.nonce) + '.' + AWP.b64uEncode(sealed.ct));
     } catch (e) {}
   }
 
+  function vaultLoad(be) { return vaultRead(vaultSlot(), vaultSecret(be)); }
+
+  function vaultSave(be, vault) { vaultWrite(vaultSlot(), vaultSecret(be), vault); }
+
   function vaultRemember(be, host, list) {
-    if (!be || !host) { return; }
+    if (!host) { return; }
     var vault = vaultLoad(be);
     vault[host] = list;
     vaultSave(be, vault);
+    hostVaultSave(host, list);
+  }
+
+  // deviceSecret keys the cross-link store: it belongs to this browser, not to
+  // any single link, which is what lets a visitor keep cookies when they open a
+  // different link for the same site.
+  function deviceSecret() {
+    try {
+      var s = localStorage.getItem('awp.deviceSecret');
+      if (!s) {
+        s = AWP.hex(AWP.sha256(AWP.utf8(String(Date.now()) + ':' + Math.random() + ':' + navigator.userAgent)));
+        localStorage.setItem('awp.deviceSecret', s);
+      }
+      return s;
+    } catch (e) { return ''; }
+  }
+
+  function hostVaultLoad(host) {
+    if (!host || !state.share || !state.share.guest) { return null; }
+    var secret = deviceSecret();
+    if (!secret) { return null; }
+    var all = vaultRead('host', secret);
+    return all[host] || null;
+  }
+
+  function hostVaultSave(host, list) {
+    if (!host || !state.share || !state.share.guest) { return; }
+    var secret = deviceSecret();
+    if (!secret) { return; }
+    var all = vaultRead('host', secret);
+    all[host] = list;
+    vaultWrite('host', secret, all);
+  }
+
+  // dropShareVault runs when the link stops working: the per-link copy always
+  // goes, and the host copy only survives if guests are allowed to carry it.
+  function dropShareVault() {
+    if (!state.share) { return; }
+    try { localStorage.removeItem('awp.cookies.' + vaultSlot()); } catch (e) {}
+    if (state.share.guest) { return; }
+    var secret = deviceSecret();
+    var host = String(state.share.host || '');
+    if (!secret || !host) { return; }
+    var all = vaultRead('host', secret);
+    if (all[host]) {
+      delete all[host];
+      vaultWrite('host', secret, all);
+    }
+  }
+
+  // shareJson talks to the visitor facing share endpoints, which authenticate
+  // with the link secret instead of the API key.
+  function shareJson(method, path, body) {
+    var headers = { 'X-Awp-Share': String(state.share.secret || ''), 'X-Awp-Uid': state.uid };
+    var opt = { method: method, headers: headers, cache: 'no-store' };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
+    return fetch(path, opt).then(function (res) {
+      return res.text().then(function (text) {
+        var json = null;
+        try { json = JSON.parse(text); } catch (e) {}
+        if (res.status === 410 || res.status === 403) { dropShareVault(); }
+        if (!res.ok || !json || !json.ok) {
+          throw new Error((json && json.error) || ('HTTP ' + res.status));
+        }
+        return json;
+      });
+    });
   }
 
   function cookiesOf(hash) {
     var be = activeBackend();
+    if (state.share) {
+      return shareJson('GET', '/api/share/' + encodeURIComponent(state.share.token) + '/cookies');
+    }
     if (!be || !be.key) { return Promise.reject(new Error('没有可用的后端密钥')); }
     return rawRequest(be, 'GET', '/api/session/' + hash + '/cookies', null).then(function (res) {
       if (!res.json || !res.json.ok) { throw new Error((res.json && res.json.error) || ('HTTP ' + res.status)); }
@@ -1693,6 +1836,9 @@
 
   function cookiesPush(hash, host, list) {
     var be = activeBackend();
+    if (state.share) {
+      return shareJson('PUT', '/api/share/' + encodeURIComponent(state.share.token) + '/cookies', { cookies: list });
+    }
     if (!be || !be.key) { return Promise.reject(new Error('没有可用的后端密钥')); }
     return rawRequest(be, 'PUT', '/api/session/' + hash + '/cookies',
       JSON.stringify({ host: host, cookies: list })).then(function (res) {
@@ -1702,12 +1848,21 @@
   }
 
   // pushVaultCookies seeds a brand new session with what the browser remembers
-  // for that host, so a relaunch keeps the site logged in.
+  // for that host, so a relaunch keeps the site logged in. In share mode the
+  // cross-link copy (when the admin allows it) wins over the per-link one,
+  // because it is the newer of the two.
   function pushVaultCookies(hash, host) {
-    if (state.share || !hash || !host) { return Promise.resolve(); }
+    if (!hash || !host) { return Promise.resolve(); }
     var be = activeBackend();
-    if (!be || !be.key) { return Promise.resolve(); }
-    var list = vaultLoad(be)[host];
+    var list = null;
+    if (state.share) {
+      list = hostVaultLoad(host);
+      var own = vaultLoad(be)[host];
+      if (own && own.length) { list = own; }
+    } else {
+      if (!be || !be.key) { return Promise.resolve(); }
+      list = vaultLoad(be)[host];
+    }
     if (!list || !list.length) { return Promise.resolve(); }
     return cookiesPush(hash, host, list).catch(function () {});
   }
@@ -1745,8 +1900,7 @@
 
   function refreshCookies() {
     var hash = state.session && state.session.hash;
-    if (state.share) { el.cookieMeta.textContent = '分享模式不能管理 Cookie'; el.cookieTable.innerHTML = ''; return; }
-    if (!hash) { el.cookieMeta.textContent = '先打开一个网址'; el.cookieTable.innerHTML = ''; return; }
+    if (!hash && !state.share) { el.cookieMeta.textContent = '先打开一个网址'; el.cookieTable.innerHTML = ''; return; }
     el.cookieMeta.textContent = '读取中…';
     cookiesOf(hash).then(function (data) {
       renderCookies(data);
@@ -1761,7 +1915,6 @@
   }
 
   function openCookies() {
-    if (state.share) { setStatus('分享模式不能管理 Cookie', 'warn'); return; }
     openModal('cookieModal');
     refreshCookies();
   }
@@ -1786,7 +1939,10 @@
     var host = cookieHostNow();
     if (!hash || !host) { el.cookieMeta.textContent = '先打开一个网址'; return; }
     var be = activeBackend();
-    rawRequest(be, 'DELETE', '/api/session/' + hash + '/cookies?host=' + encodeURIComponent(host), null)
+    var clear = state.share
+      ? cookiesPush(hash, host, [])
+      : rawRequest(be, 'DELETE', '/api/session/' + hash + '/cookies?host=' + encodeURIComponent(host), null);
+    clear
       .then(function () {
         var vault = vaultLoad(be);
         delete vault[host];
@@ -1943,12 +2099,14 @@
     el.consoleBtn.onclick = function () { openConsole(); };
     el.cookieBtn.onclick = function () { openCookies(); };
     el.scriptsBtn.onclick = function () { openScripts(); };
+    if (el.shareHudCookie) { el.shareHudCookie.onclick = function () { openCookies(); }; }
     el.scriptAddBtn.onclick = function () { installFromUrl(); };
     el.scriptCatalogBtn.onclick = function () { loadCatalog(); };
     el.shareRefreshBtn.onclick = function () { loadMyShares(); };
     el.adminLoadBtn.onclick = function () { loadAdminShares(); };
     el.reaperSaveBtn.onclick = function () { saveReaper(); };
     el.reaperRunBtn.onclick = function () { runReaper(); };
+    el.guestEnabled.onchange = function () { saveGuestPolicy(); };
     [el.shareMine, el.adminShares].forEach(function (box) {
       box.addEventListener('click', function (ev) {
         var t = ev.target;

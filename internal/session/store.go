@@ -38,6 +38,10 @@ type Session struct {
 	schemes  map[string]string
 	hosts    map[string]bool
 	jar      *Jar
+	// visitors remembers which visitor uids opened this session. Share links
+	// are used by many people; the session belongs to the sharer, so visitors
+	// are tracked next to it instead of replacing its owner.
+	visitors map[string]bool
 }
 
 func newSession(hash, uid, startURL string, ttl time.Duration, scheme, host string) *Session {
@@ -52,6 +56,7 @@ func newSession(hash, uid, startURL string, ttl time.Duration, scheme, host stri
 		schemes:  map[string]string{},
 		hosts:    map[string]bool{},
 		jar:      NewJar(),
+		visitors: map[string]bool{},
 	}
 	if host != "" {
 		s.schemes[strings.ToLower(host)] = scheme
@@ -86,6 +91,32 @@ func (s *Session) Rotated(now time.Time, graceDays int64) bool {
 		return false
 	}
 	return secure.DayBucket(now)-bucket > graceDays
+}
+
+// NoteVisitor records a visitor uid on this session and returns how many
+// distinct visitors have been seen. The list is capped so a busy link cannot
+// grow the state file without bound.
+func (s *Session) NoteVisitor(uid string) int {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.visitors == nil {
+		s.visitors = map[string]bool{}
+	}
+	if len(s.visitors) < 32 {
+		s.visitors[uid] = true
+	}
+	return len(s.visitors)
+}
+
+// VisitorCount reports how many distinct visitors opened this session.
+func (s *Session) VisitorCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.visitors)
 }
 
 // Touch refreshes the idle timer and returns the hit count.
