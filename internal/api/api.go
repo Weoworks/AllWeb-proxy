@@ -511,15 +511,23 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request, key s
 		s.writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	ttl := time.Duration(req.TTL) * time.Second
-	if ttl <= 0 {
-		ttl = share.DefaultTTL
-	}
-	if ttl < share.MinTTL {
-		ttl = share.MinTTL
-	}
-	if ttl > share.MaxTTL {
-		ttl = share.MaxTTL
+	// ttl == 0 is the explicit "never expires" request; a negative or missing
+	// value falls back to the default lifetime. Anything else is clamped.
+	var exp int64
+	switch {
+	case req.TTL == 0:
+		exp = 0
+	case req.TTL < 0:
+		exp = time.Now().Add(share.DefaultTTL).Unix()
+	default:
+		ttl := time.Duration(req.TTL) * time.Second
+		if ttl < share.MinTTL {
+			ttl = share.MinTTL
+		}
+		if ttl > share.MaxTTL {
+			ttl = share.MaxTTL
+		}
+		exp = time.Now().Add(ttl).Unix()
 	}
 	nonce := strings.TrimSpace(req.Nonce)
 	if nonce == "" {
@@ -540,7 +548,7 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request, key s
 		URL:    target.String(),
 		Nonce:  nonce,
 		Host:   target.Host,
-		Exp:    time.Now().Add(ttl).Unix(),
+		Exp:    exp,
 		Key:    linkKey,
 		Cookie: req.Carry,
 	}
@@ -593,6 +601,7 @@ func (s *Server) shareInfo(r *http.Request, g *share.Grant, sess *session.Sessio
 		"proxyBase": base + "/p/" + sess.Hash + "/",
 		"entry":     entry,
 		"expiresAt": g.Exp,
+		"never":     g.NeverExpires(),
 		"cookies":   g.Cookie,
 		"link":      s.shareLink(r, token),
 		"share": map[string]any{
@@ -617,7 +626,12 @@ func (s *Server) ensureShareSession(g *share.Grant, token string) *session.Sessi
 	if u, err := url.Parse(g.URL); err == nil && u.Scheme != "" {
 		scheme = u.Scheme
 	}
-	sess := s.store.CreateShared(hash, g.UID, g.URL, scheme, g.Host, g.Key, g.ExpiresAt())
+	sessExp := g.ExpiresAt()
+	if g.NeverExpires() {
+		// An unlimited link must not die with the session TTL.
+		sessExp = time.Now().Add(10 * 365 * 24 * time.Hour)
+	}
+	sess := s.store.CreateShared(hash, g.UID, g.URL, scheme, g.Host, g.Key, sessExp)
 	if g.Cookie && len(sess.Jar().SnapshotHost(g.Host)) == 0 {
 		if snap := s.cookieBank.Load(share.ID(token)); len(snap) > 0 {
 			sess.Jar().ReplaceHost(g.Host, fromShareCookies(snap))

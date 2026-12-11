@@ -281,8 +281,17 @@
           <option value="86400" selected>24 小时</option>
           <option value="604800">7 天</option>
           <option value="2592000">30 天</option>
+          <option value="custom">自定义…</option>
+          <option value="0">无限期</option>
         </select>
       </label>
+      <div class="share-custom hidden" id="shareCustom">
+        <input id="shareCustomValue" type="number" min="1" max="8760" step="1" value="12" inputmode="numeric">
+        <select id="shareCustomUnit">
+          <option value="hour">小时</option>
+          <option value="day">天</option>
+        </select>
+      </div>
       <button class="btn primary" id="shareCreateBtn">生成链接</button>
     </div>
     <label class="field check">

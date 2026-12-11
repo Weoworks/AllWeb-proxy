@@ -651,3 +651,5 @@ body.is-share .share-hud { display: inline-flex; }
 }
 
 .blank-hint {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  padding: 8px 14px;\n  background: #3a2f12;\n  color: #f5d98a;\n  font-size: 13px;\n  border-bottom: 1px solid #5a4718;\n}\n\n.blank-hint.hidden { display: none; }\n
+
+.share-custom {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  margin-top: -4px;\n  margin-bottom: 6px;\n}\n\n.share-custom.hidden { display: none; }\n\n.share-custom input { width: 110px; }\n

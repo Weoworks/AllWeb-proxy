@@ -65,7 +65,7 @@
       'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
       'consoleBtn', 'cookieBtn', 'cookieModal', 'cookieMeta', 'cookieTable', 'cookieRefreshBtn',
       'cookiePullVaultBtn', 'cookieExportBtn', 'cookieClearBtn', 'cookieIO', 'cookieImportBtn',
-      'shareCookies', 'scriptsBtn', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
+      'shareCookies', 'shareCustom', 'shareCustomValue', 'shareCustomUnit', 'scriptsBtn', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
       'scriptInstalled', 'scriptCatalog', 'scriptCatalogBtn',
       'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
@@ -975,7 +975,23 @@
     return base + u.host + (u.pathname || "/") + (u.search || "");
   }
 
+  // shareTtlSeconds turns the picker into seconds; 0 means "never expires".
+  function shareTtlSeconds() {
+    var raw = String(el.shareTtl.value || "");
+    if (raw === "custom") {
+      var n = parseInt(el.shareCustomValue.value, 10);
+      if (!(n > 0)) { n = 1; }
+      var unit = el.shareCustomUnit.value === "day" ? 86400 : 3600;
+      var max = el.shareCustomUnit.value === "day" ? 365 : 8760;
+      if (n > max) { n = max; el.shareCustomValue.value = String(max); }
+      return n * unit;
+    }
+    var v = parseInt(raw, 10);
+    return isNaN(v) ? 86400 : v;
+  }
+
   function shareExpiryText(sec) {
+    if (sec === 0) { return "永不过期"; }
     if (!sec) { return "未知"; }
     try { return new Date(sec * 1000).toLocaleString(); } catch (e) { return String(sec); }
   }
@@ -1695,7 +1711,7 @@
       el.shareMeta.textContent = "请填写要分享的网址";
       return;
     }
-    var ttl = parseInt(el.shareTtl.value, 10) || 86400;
+    var ttl = shareTtlSeconds();
     el.shareResult.classList.remove("hidden");
     el.shareMeta.textContent = "生成中…";
     el.shareLink.value = "";
@@ -1707,8 +1723,8 @@
     apiFetch(be, "POST", "/api/share", body).then(function (res) {
       state.shareLast = { token: res.token, link: res.link };
       el.shareLink.value = res.link;
-      el.shareMeta.textContent = "有效期至 " + shareExpiryText(res.expiresAt) +
-        " · 可访问 " + res.host + " 及其子域" +
+      var when = res.never ? "永不过期" : "有效期至 " + shareExpiryText(res.expiresAt);
+      el.shareMeta.textContent = when + " · 可访问 " + res.host + " 及其子域" +
         (res.cookies ? " · 已附带登录状态" : "");
       log("ok", "分享链接 " + res.link);
     }).catch(function (err) {
@@ -1790,6 +1806,11 @@
     el.scriptsBtn.onclick = function () { openScripts(); };
     el.scriptAddBtn.onclick = function () { installFromUrl(); };
     el.scriptCatalogBtn.onclick = function () { loadCatalog(); };
+    el.shareTtl.onchange = function () {
+      var custom = el.shareTtl.value === "custom";
+      el.shareCustom.classList.toggle("hidden", !custom);
+      if (custom) { el.shareCustomValue.focus(); }
+    };
     el.scriptInstalled.addEventListener('click', function (ev) {
       var t = ev.target;
       if (!t || !t.closest) { return; }

@@ -86,6 +86,10 @@ func (b *CookieBank) saveLocked() error {
 
 // Save stores the snapshot for one share id until exp.
 func (b *CookieBank) Save(id, host string, cookies []Cookie, exp time.Time) error {
+	if exp.IsZero() {
+		// Unlimited links keep their snapshot until the link is revoked.
+		exp = time.Now().Add(10 * 365 * 24 * time.Hour)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.m[id] = cookieEntry{Exp: exp.Unix(), Host: host, Cookies: cookies}

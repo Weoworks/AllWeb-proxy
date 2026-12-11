@@ -26,9 +26,10 @@ const (
 	Version = 1
 	// DefaultTTL is used when the caller does not pick a lifetime.
 	DefaultTTL = 24 * time.Hour
-	// MinTTL and MaxTTL clamp the requested lifetime.
+	// MinTTL and MaxTTL clamp the requested lifetime. Exp == 0 means the link
+	// never expires and bypasses the clamp.
 	MinTTL = time.Minute
-	MaxTTL = 30 * 24 * time.Hour
+	MaxTTL = 365 * 24 * time.Hour
 	// SignatureBytes is how many HMAC bytes are kept for the token signature.
 	SignatureBytes = 16
 )
@@ -57,11 +58,25 @@ type Grant struct {
 	Cookie bool `json:"c,omitempty"`
 }
 
-// ExpiresAt returns the expiry as a time.
-func (g *Grant) ExpiresAt() time.Time { return time.Unix(g.Exp, 0) }
+// ExpiresAt returns the expiry as a time. A zero time means the link never
+// expires (Exp == 0), which the UI exposes as 无限期.
+func (g *Grant) ExpiresAt() time.Time {
+	if g.Exp <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(g.Exp, 0)
+}
+
+// NeverExpires reports whether the link was created without a deadline.
+func (g *Grant) NeverExpires() bool { return g.Exp <= 0 }
 
 // Expired reports whether the grant is past its expiry.
-func (g *Grant) Expired(now time.Time) bool { return !now.Before(g.ExpiresAt()) }
+func (g *Grant) Expired(now time.Time) bool {
+	if g.NeverExpires() {
+		return false
+	}
+	return !now.Before(g.ExpiresAt())
+}
 
 // signGrant is the token MAC: domain separated, truncated to 128 bits.
 func signGrant(secret []byte, body []byte) []byte {
@@ -102,7 +117,8 @@ func Parse(secret []byte, token string) (*Grant, error) {
 	if err := json.Unmarshal(body, &g); err != nil {
 		return nil, ErrBadToken
 	}
-	if g.V != Version || g.UID == "" || g.URL == "" || g.Host == "" || g.Key == "" || g.Exp <= 0 {
+	// Exp == 0 is the explicit "never expires" value; negative is malformed.
+	if g.V != Version || g.UID == "" || g.URL == "" || g.Host == "" || g.Key == "" || g.Exp < 0 {
 		return nil, ErrBadToken
 	}
 	return &g, nil
@@ -160,7 +176,8 @@ func (r *Registry) load() {
 	}
 	now := time.Now().Unix()
 	for _, rec := range list {
-		if rec.ID != "" && rec.Exp > now {
+		// Exp == 0 marks a revoked unlimited link: keep it forever.
+		if rec.ID != "" && (rec.Exp == 0 || rec.Exp > now) {
 			r.revoked[rec.ID] = rec.Exp
 		}
 	}
@@ -173,7 +190,7 @@ func (r *Registry) saveLocked() error {
 	now := time.Now().Unix()
 	list := make([]record, 0, len(r.revoked))
 	for id, exp := range r.revoked {
-		if exp <= now {
+		if exp > 0 && exp <= now {
 			delete(r.revoked, id)
 			continue
 		}
@@ -207,7 +224,8 @@ func (r *Registry) IsRevoked(id string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().Unix() > exp {
+	// exp == 0 marks a revoked unlimited link, which never ages out.
+	if exp > 0 && time.Now().Unix() > exp {
 		delete(r.revoked, id)
 		return false
 	}

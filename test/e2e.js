@@ -440,6 +440,38 @@ async function main() {
     const afterRevoke = await fetch(share.link);
     check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
 
+    console.log('== share ttl ==');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hoursShare = await (await fetch(base + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 7200 })
+    })).json();
+    check('custom hours are honoured', Math.abs(hoursShare.expiresAt - (nowSec + 7200)) < 90 && hoursShare.never === false,
+      'exp ' + hoursShare.expiresAt);
+
+    const daysShare = await (await fetch(base + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 3 * 86400 })
+    })).json();
+    check('custom days are honoured', Math.abs(daysShare.expiresAt - (nowSec + 3 * 86400)) < 90, 'exp ' + daysShare.expiresAt);
+
+    const foreverRes = await fetch(base + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 0 })
+    });
+    const forever = await foreverRes.json();
+    check('unlimited share has no deadline', foreverRes.status === 200 && forever.never === true && forever.expiresAt === 0,
+      JSON.stringify(forever).slice(0, 140));
+    const foreverPage = await fetch(forever.link);
+    check('unlimited share page opens', foreverPage.status === 200, 'status ' + foreverPage.status);
+    const foreverEntry = await fetch(forever.entry);
+    check('unlimited share proxies the page', foreverEntry.status === 200 && (await foreverEntry.text()).indexOf('home') >= 0,
+      'status ' + foreverEntry.status);
+    await fetch(base + '/api/share/' + forever.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
+    check('unlimited share can still be revoked', (await fetch(forever.link)).status === 410, 'revoke failed');
     console.log('== plugins ==');
     const pluginRes = await fetch(base + '/_awp/plugins.js');
     const pluginText = await pluginRes.text();
