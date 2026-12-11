@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-//go:embed index.html style.css app.js crypto.js boot.js sw.js
+//go:embed index.html style.css app.js crypto.js boot.js sw.js plugins.js
 var content embed.FS
 
 // BootPath is where the injected iframe bootstrap script is served.
@@ -45,6 +45,12 @@ func contentType(name string) string {
 
 // BootScript returns the iframe bootstrap script source.
 func BootScript() ([]byte, error) { return content.ReadFile("boot.js") }
+
+// PluginsPath is where the in-page plugin runtime is served.
+const PluginsPath = "/_awp/plugins.js"
+
+// PluginsScript returns the in-page plugin runtime source.
+func PluginsScript() ([]byte, error) { return content.ReadFile("plugins.js") }
 
 // ShareDocument returns the SPA shell with the share grant injected as
 // window.__AWP_SHARE__, so the very first script that runs already knows the
@@ -128,6 +134,20 @@ func BootHandler() http.Handler {
 	})
 }
 
+// PluginsHandler serves the in-page plugin runtime. Every proxied document loads
+// it, so a backend-only deployment needs it too.
+func PluginsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := PluginsScript()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		serveScript(w, r, data)
+	})
+}
+
 // SWScript returns the service worker source.
 func SWScript() ([]byte, error) { return content.ReadFile("sw.js") }
 
@@ -156,6 +176,10 @@ func SWHandler() http.Handler {
 // Handler serves the frontend, falling back to index.html for unknown paths.
 func Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == PluginsPath {
+			PluginsHandler().ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == BootPath {
 			data, err := BootScript()
 			if err != nil {

@@ -32,6 +32,7 @@ type Server struct {
 	log        *logx.Logger
 	shares     *share.Registry
 	cookieBank *share.CookieBank
+	catalog    catalogCache
 }
 
 // New builds the API server.
@@ -59,6 +60,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	inner.HandleFunc("GET /api/session/{hash}", s.authed(s.handleGetSession))
 	inner.HandleFunc("DELETE /api/session/{hash}", s.authed(s.handleDeleteSession))
 	inner.HandleFunc("GET /api/sessions", s.authed(s.handleListSessions))
+	inner.HandleFunc("GET /api/scripts", s.authed(s.handleScriptCatalog))
+	inner.HandleFunc("POST /api/scripts/fetch", s.authed(s.handleScriptFetch))
 	inner.HandleFunc("GET /api/session/{hash}/cookies", s.authed(s.handleGetCookies))
 	inner.HandleFunc("PUT /api/session/{hash}/cookies", s.authed(s.handlePutCookies))
 	inner.HandleFunc("DELETE /api/session/{hash}/cookies", s.authed(s.handleDeleteCookies))

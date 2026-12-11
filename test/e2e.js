@@ -440,6 +440,14 @@ async function main() {
     const afterRevoke = await fetch(share.link);
     check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
 
+    console.log('== plugins ==');
+    const pluginRes = await fetch(base + '/_awp/plugins.js');
+    const pluginText = await pluginRes.text();
+    check('plugin runtime is served', pluginRes.status === 200 && pluginText.indexOf('AWP_PLUGIN') > 0, 'status ' + pluginRes.status);
+    const pdoc = await fetch(base + '/p/' + hash + '/' + hostA + '/');
+    const ptext = await pdoc.text();
+    check('plugin runtime is injected into documents',
+      ptext.indexOf('/_awp/plugins.js') > 0 && ptext.indexOf('data-awp-host="' + hostA + '"') > 0, ptext.slice(0, 200));
     console.log('== cookies ==');
     const ck = await createSession(base, KEY, UID, 'http://' + hostA + '/');
     const ckHash = ck.body.hash;

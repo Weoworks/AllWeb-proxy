@@ -69,7 +69,39 @@ func (p *Proxy) injectionSnippet(r *http.Request, selfURL string, direct bool) s
 	// history hooks, and page scripts that run at parse time must already see
 	// them. It is one small same-origin request, served from the binary.
 	b.WriteString("\"></script>")
+	// The plugin runtime runs user installed scripts for this host. It waits for
+	// DOMContentLoaded, so it never delays the document itself.
+	b.WriteString("<script src=\"")
+	b.WriteString(escapeAttrValue(strings.TrimSuffix(p.BaseURL(r), "/") + web.PluginsPath))
+	b.WriteString("\" data-awp-host=\"")
+	b.WriteString(escapeAttrValue(upstreamHost(selfURL)))
+	b.WriteString("\" defer></script>")
 	return b.String()
+}
+
+
+// upstreamHost extracts the proxied host from a proxy URL such as
+// https://proxy.example/p/{hash}/www.example.com/path — the plugin runtime needs
+// it to pick the scripts installed for this site.
+func upstreamHost(selfURL string) string {
+	rest := selfURL
+	if i := strings.Index(rest, "/p/"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	// Skip the session hash: the host is the segment after it.
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.IndexByte(rest, '?'); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
 }
 
 // indexOpenTag finds name in lower, requiring a tag boundary after it.

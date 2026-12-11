@@ -28,6 +28,7 @@
       <button class="btn ghost" id="settingsBtn" title="设置">设置</button>
       <button class="btn ghost" id="consoleBtn" title="后端控制台">控制台</button>
       <button class="btn ghost" id="cookieBtn" title="Cookie 管理">Cookie</button>
+      <button class="btn ghost" id="scriptsBtn" title="脚本 / 插件">脚本</button>
       <button class="btn ghost" id="logBtn" title="日志">日志</button>
     </div>
   </header>
@@ -159,6 +160,11 @@
           </div>
         </section>
       </div>
+    </div>
+    <div class="blank-hint hidden" id="blankHint">
+      <span>页面在自己的脚本里刷新了文档，沙箱模式下会变成空白。</span>
+      <button class="btn primary small" id="blankHintBtn">用直连模式重开</button>
+      <button class="icon-btn" id="blankHintClose" title="关闭">&#10005;</button>
     </div>
     <iframe id="frame" class="frame hidden"
             sandbox="allow-scripts allow-forms allow-popups allow-modals allow-popups-to-escape-sandbox"
@@ -294,6 +300,32 @@
         <button class="btn danger" id="shareRevokeBtn">撤销</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- scripts -->
+<div class="modal hidden" id="scriptModal">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>脚本 / 插件</h2>
+      <button class="icon-btn" data-close="scriptModal">&#10005;</button>
+    </div>
+    <p class="modal-note">
+      脚本在页面里运行，用来修站点自己的毛病（比如某个站只在沙箱模式下白屏）。
+      可以从下面的目录一键安装，也可以直接粘贴脚本链接。脚本按域名生效，只在你打开的页面里跑。
+    </p>
+    <div class="console-meta" id="scriptMeta">还没有安装脚本</div>
+
+    <div class="script-add">
+      <input id="scriptUrl" type="text" spellcheck="false" placeholder="脚本链接，例如 https://example.com/fix.js">
+      <button class="btn primary" id="scriptAddBtn">从链接安装</button>
+    </div>
+
+    <h3 class="modal-sub">已安装</h3>
+    <div id="scriptInstalled"></div>
+
+    <h3 class="modal-sub">目录 <button class="btn ghost small" id="scriptCatalogBtn">刷新</button></h3>
+    <div id="scriptCatalog"></div>
   </div>
 </div>
 

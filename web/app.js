@@ -30,6 +30,11 @@
     loadTimer: 0,
     fpPromise: null,
     cookieList: [],
+    catalog: [],
+    catalogBase: '',
+    frameAlive: 0,
+    frameWarned: false,
+    frameWatchTimer: 0,
     swWait: {},
     directActive: false,
     info: {},
@@ -60,7 +65,8 @@
       'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
       'consoleBtn', 'cookieBtn', 'cookieModal', 'cookieMeta', 'cookieTable', 'cookieRefreshBtn',
       'cookiePullVaultBtn', 'cookieExportBtn', 'cookieClearBtn', 'cookieIO', 'cookieImportBtn',
-      'shareCookies',
+      'shareCookies', 'scriptsBtn', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
+      'scriptInstalled', 'scriptCatalog', 'scriptCatalogBtn',
       'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
       'shareBannerText', 'shareBtn', 'shareModal', 'shareTarget', 'shareTtl',
@@ -374,6 +380,14 @@
     var title = '';
     if (env.kind === 'html') {
       hideWelcome();
+      // A sandboxed frame cannot read our localStorage, so the matching user
+      // scripts are inlined into the document instead.
+      text = injectPlugins(text, hostOf(env.url || ''));
+      // A site that calls location.reload() inside about:srcdoc comes back as an
+      // empty document, which looks like a blank page. The guard lets the shell
+      // notice that the frame went silent.
+      text = '<script>(function(){function p(){try{parent.postMessage({type:"awp-alive"},"*")}catch(e){}}p();setInterval(p,1000)})();<\/script>' + text;
+      startFrameWatch();
       el.frame.srcdoc = text;
       var m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text);
       if (m) { title = m[1].trim(); }
@@ -1208,6 +1222,238 @@
     });
   }
 
+  /* ---------- blank frame watchdog ---------- */
+
+  // A sandboxed document that reloads itself (location.reload inside
+  // about:srcdoc) comes back empty: the DOM is gone but the iframe keeps
+  // painting white. Nothing in the page can intercept that — location is
+  // unforgeable — so the shell watches the liveness ping instead and offers the
+  // way out that always works: the same URL in direct mode.
+  function startFrameWatch() {
+    state.frameAlive = Date.now();
+    state.frameWarned = false;
+    if (state.frameWatchTimer) { return; }
+    state.frameWatchTimer = setInterval(function () {
+      if (!state.current || !state.current.upstream) { return; }
+      if (state.frameWarned) { return; }
+      var age = Date.now() - (state.frameAlive || 0);
+      if (age < 5000) { return; }
+      state.frameWarned = true;
+      var upstream = state.current.upstream;
+      log('warn', '页面自行 reload 后变成空白（沙箱模式的限制）: ' + upstream);
+      setStatus('空白：站点自己刷新了文档（沙箱模式限制）', 'warn');
+      showBlankHint(upstream);
+    }, 1200);
+  }
+
+  function showBlankHint(upstream) {
+    var bar = document.getElementById('blankHint');
+    if (!bar) { return; }
+    bar.classList.remove('hidden');
+    var btn = document.getElementById('blankHintBtn');
+    btn.onclick = function () {
+      bar.classList.add('hidden');
+      state.direct = true;
+      localStorage.setItem(LS.direct, '1');
+      log('ok', '改用直连模式重开: ' + upstream);
+      openUrl(upstream);
+    };
+    var close = document.getElementById('blankHintClose');
+    close.onclick = function () { bar.classList.add('hidden'); };
+  }
+
+  /* ---------- user scripts ---------- */
+
+  var SCRIPTS_KEY = 'awp.scripts';
+
+  function installedScripts() {
+    try {
+      var list = JSON.parse(localStorage.getItem(SCRIPTS_KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+
+  function saveScripts(list) {
+    localStorage.setItem(SCRIPTS_KEY, JSON.stringify(list));
+  }
+
+  function hostMatches(host, pattern) {
+    var h = String(host || '').toLowerCase().replace(/:\d+$/, '');
+    var p = String(pattern || '').toLowerCase().replace(/^\./, '');
+    if (!h || !p) { return false; }
+    if (p === '*') { return true; }
+    return h === p || h.slice(-(p.length + 1)) === '.' + p;
+  }
+
+  function scriptsFor(host) {
+    return installedScripts().filter(function (e) {
+      return e && e.enabled !== false && e.source && (e.hosts || []).some(function (p) { return hostMatches(host, p); });
+    });
+  }
+
+  // injectPlugins inlines the matching scripts into a document that is rendered
+  // through iframe[srcdoc]. A sandboxed frame has an opaque origin, so it cannot
+  // read the shell's localStorage; the shell has to paste the sources in.
+  function injectPlugins(html, host) {
+    var list = scriptsFor(host);
+    if (!list.length) { return html; }
+    var js = list.map(function (e) {
+      return '/* awp-plugin:' + (e.id || e.name || '') + ' */\n' + String(e.source).replace(/<\/script/gi, '<\\/script');
+    }).join('\n;\n');
+    var tag = '<script data-awp-plugin="inline">\n' + js + '\n</script>';
+    var lower = html.toLowerCase();
+    var at = lower.indexOf('<head');
+    if (at >= 0) {
+      var end = lower.indexOf('>', at);
+      if (end >= 0) { return html.slice(0, end + 1) + tag + html.slice(end + 1); }
+    }
+    return tag + html;
+  }
+
+  function installScript(entry) {
+    if (!entry || !entry.source) { return false; }
+    var hosts = (entry.hosts || []).filter(Boolean);
+    if (!hosts.length) { return false; }
+    var list = installedScripts();
+    var id = entry.id || entry.url || entry.name || ('s' + Date.now());
+    var existing = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) { existing = i; break; }
+    }
+    var rec = {
+      id: id,
+      name: entry.name || id,
+      hosts: hosts,
+      source: entry.source,
+      url: entry.url || '',
+      note: entry.note || '',
+      enabled: true,
+      installed: Date.now()
+    };
+    if (existing >= 0) { rec.enabled = list[existing].enabled !== false; rec.installed = list[existing].installed || Date.now(); list[existing] = rec; }
+    else { list.push(rec); }
+    saveScripts(list);
+    return true;
+  }
+
+  function renderScripts() {
+    var list = installedScripts();
+    el.scriptMeta.textContent = list.length
+      ? '已安装 ' + list.length + ' 个脚本 · 生效域名 ' + list.map(function (e) { return (e.hosts || []).join('/'); }).join('，').slice(0, 100)
+      : '还没有安装脚本';
+    if (!list.length) {
+      el.scriptInstalled.innerHTML = '<div class="console-meta">空。可以从下面的目录安装，或粘贴一个脚本链接。</div>';
+      return;
+    }
+    el.scriptInstalled.innerHTML = '<table class="console-table"><thead><tr><th>名字</th><th>域名</th><th>状态</th><th></th></tr></thead><tbody>' +
+      list.map(function (e, i) {
+        return '<tr><td>' + escapeHtml(e.name || e.id) + (e.note ? '<div class="console-meta">' + escapeHtml(e.note).slice(0, 80) + '</div>' : '') + '</td>' +
+          '<td class="mono">' + escapeHtml((e.hosts || []).join(', ')) + '</td>' +
+          '<td>' + (e.enabled === false ? '已停用' : '启用') + '</td>' +
+          '<td><button class="btn ghost small" data-script-toggle="' + i + '">' + (e.enabled === false ? '启用' : '停用') + '</button> ' +
+          '<button class="btn danger small" data-script-del="' + i + '">删除</button></td></tr>';
+      }).join('') + '</tbody></table>';
+  }
+
+  function toggleScript(i) {
+    var list = installedScripts();
+    if (!list[i]) { return; }
+    list[i].enabled = list[i].enabled === false;
+    saveScripts(list);
+    renderScripts();
+  }
+
+  function deleteScript(i) {
+    var list = installedScripts();
+    if (!list[i]) { return; }
+    var gone = list.splice(i, 1)[0];
+    saveScripts(list);
+    renderScripts();
+    log('warn', '已删除脚本 ' + (gone.name || gone.id));
+  }
+
+  function installFromUrl() {
+    var be = activeBackend();
+    if (!be || !be.key) { setStatus('先配置一个带密钥的后端', 'err'); return; }
+    var raw = String(el.scriptUrl.value || '').trim();
+    if (!raw) { el.scriptMeta.textContent = '请填写脚本链接'; return; }
+    el.scriptMeta.textContent = '下载中…';
+    apiFetch(be, 'POST', '/api/scripts/fetch', { url: raw }).then(function (res) {
+      var hosts = res.hosts || [];
+      if (!hosts.length) {
+        var host = cookieHostNow() || (state.current && state.current.upstream ? hostOf(state.current.upstream) : '');
+        if (!host) { throw new Error('脚本没有声明 @host，请先在地址栏打开要修复的站点'); }
+        hosts = [host];
+        log('warn', '脚本没有 @host，按当前站点 ' + host + ' 生效');
+      }
+      var ok = installScript({ id: res.sha256 || raw, name: res.name || raw.split('/').pop(), hosts: hosts, source: res.source, url: raw, note: res.note });
+      if (!ok) { throw new Error('脚本内容为空'); }
+      el.scriptUrl.value = '';
+      renderScripts();
+      el.scriptMeta.textContent = '已安装 ' + (res.name || '脚本') + ' · ' + hosts.join(', ');
+    }).catch(function (err) {
+      el.scriptMeta.textContent = '安装失败：' + err.message;
+      log('err', '脚本安装失败: ' + err.message);
+    });
+  }
+
+  function loadCatalog() {
+    var be = activeBackend();
+    if (!be || !be.key) { el.scriptCatalog.innerHTML = '<div class="console-meta">先配置一个带密钥的后端</div>'; return; }
+    el.scriptCatalog.innerHTML = '<div class="console-meta">读取中…</div>';
+    apiFetch(be, 'GET', '/api/scripts', null).then(function (res) {
+      var list = res.scripts || [];
+      state.catalogBase = res.base || '';
+      if (!list.length) { el.scriptCatalog.innerHTML = '<div class="console-meta">目录是空的</div>'; return; }
+      state.catalog = list;
+      el.scriptCatalog.innerHTML = '<table class="console-table"><thead><tr><th>脚本</th><th>域名</th><th></th></tr></thead><tbody>' +
+        list.map(function (e, i) {
+          return '<tr><td>' + escapeHtml(e.name || e.id) + (e.note ? '<div class="console-meta">' + escapeHtml(e.note) + '</div>' : '') + '</td>' +
+            '<td class="mono">' + escapeHtml((e.hosts || []).join(', ')) + '</td>' +
+            '<td><button class="btn ghost small" data-catalog-install="' + i + '">安装</button></td></tr>';
+        }).join('') + '</tbody></table>';
+    }).catch(function (err) {
+      el.scriptCatalog.innerHTML = '<div class="console-meta">目录读取失败：' + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  function installCatalogEntry(i) {
+    var e = (state.catalog || [])[i];
+    var be = activeBackend();
+    if (!e || !be || !be.key) { return; }
+    var base = String((state.catalogBase || '') || '');
+    var file = e.file || (e.id + '.js');
+    var url = /^https?:/i.test(file) ? file : base + file;
+    el.scriptMeta.textContent = '下载 ' + url + ' …';
+    apiFetch(be, 'POST', '/api/scripts/fetch', { url: url }).then(function (res) {
+      installScript({
+        id: e.id || url, name: e.name || e.id, hosts: e.hosts || res.hosts || [],
+        source: res.source, url: url, note: e.note || res.note
+      });
+      renderScripts();
+      el.scriptMeta.textContent = '已安装 ' + (e.name || e.id);
+    }).catch(function (err) {
+      el.scriptMeta.textContent = '安装失败：' + err.message;
+    });
+  }
+
+  // Plugin messages arrive from proxied frames (they are cross-origin in
+  // sandbox mode), so they are only used for the log panel.
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d) { return; }
+    if (d.type === 'awp-alive') { state.frameAlive = Date.now(); return; }
+    if (d.type !== 'awp-plugin') { return; }
+    if (d.kind === 'error') { log('err', '脚本出错 ' + d.host + ': ' + d.data); }
+    else if (d.kind === 'done' && d.data && d.data.ran) { log('ok', '脚本 ' + d.data.ran + ' 个已在 ' + d.host + ' 执行'); }
+  });
+
+  function openScripts() {
+    openModal('scriptModal');
+    renderScripts();
+    loadCatalog();
+  }
+
   /* ---------- fingerprint ---------- */
 
   // fingerprintOf quantises stable browser traits — never the IP — into one hex
@@ -1541,6 +1787,23 @@
     el.heroConsoleBtn.onclick = function () { openConsole(); };
     el.consoleBtn.onclick = function () { openConsole(); };
     el.cookieBtn.onclick = function () { openCookies(); };
+    el.scriptsBtn.onclick = function () { openScripts(); };
+    el.scriptAddBtn.onclick = function () { installFromUrl(); };
+    el.scriptCatalogBtn.onclick = function () { loadCatalog(); };
+    el.scriptInstalled.addEventListener('click', function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) { return; }
+      var tg = t.closest('[data-script-toggle]');
+      if (tg) { toggleScript(parseInt(tg.getAttribute('data-script-toggle'), 10)); return; }
+      var dl = t.closest('[data-script-del]');
+      if (dl) { deleteScript(parseInt(dl.getAttribute('data-script-del'), 10)); }
+    });
+    el.scriptCatalog.addEventListener('click', function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) { return; }
+      var b = t.closest('[data-catalog-install]');
+      if (b) { installCatalogEntry(parseInt(b.getAttribute('data-catalog-install'), 10)); }
+    });
     el.cookieRefreshBtn.onclick = function () { refreshCookies(); };
     el.cookieExportBtn.onclick = function () { exportCookies(); };
     el.cookieImportBtn.onclick = function () { importCookies(); };

@@ -446,6 +446,8 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 | GET | `/api/session/{hash}` | 会话详情 |
 | DELETE | `/api/session/{hash}` | 结束会话 |
 | GET | `/api/sessions` | 当前 uid 的会话列表 |
+| GET | `/api/scripts` | 读取插件目录（`--scripts-base` 下的 `manifest.json`，缓存 10 分钟） |
+| POST | `/api/scripts/fetch` | `{url}` → 服务端代下载脚本，返回源码 + sha256 + `@name/@host/@note` |
 | GET | `/api/session/{hash}/cookies` | 读取该会话的 Cookie（域 / 名字 / 值 / 路径 / 过期） |
 | PUT | `/api/session/{hash}/cookies` | `{host,cookies[]}` → 用浏览器副本覆盖该域名的 Cookie |
 | DELETE | `/api/session/{hash}/cookies?host=` | 清空该域名的 Cookie（不带 host 则全部清空） |
@@ -542,6 +544,72 @@ hash = b64url( HMAC-SHA256(secret, "awp/v2/hash" | 0 | fp | 0 | url | 0 | nonce 
 - 浏览器大版本更新、字体/渲染路径变化都会让 fp 变化，表现为**旧链接失效**（重新打开一次即可）；
 - 指纹是概率性的，不做跨站跟踪、不上报服务端以外的地方；
 - 链接的生命周期现在是 `min(会话 TTL, 日桶宽限)`，长书签请重新生成。
+## 脚本 / 插件
+
+有些站点在代理里表现不对，但那是站点自己的写法（比如必须读 `localStorage`），不是代理的 bug。
+这类情况可以装一个脚本修，脚本只在你打开的页面里跑、按域名生效。
+
+### 三种安装方式
+
+1. **目录一键装**：顶栏「脚本」→ 目录列表 → 安装。目录来自仓库的 `scripts` 分支
+   （`manifest.json` + 若干 `.js`），默认地址是
+   `https://raw.githubusercontent.com/Weoworks/AllWeb-proxy/scripts/`，可以用
+   `--scripts-base` 换成自己的仓库或镜像。
+2. **粘贴链接装**：把任意 `.js` 的 URL 填进「从链接安装」。后端代你下载（顺带绕开 CORS，
+   也避免浏览器连不上 GitHub），并解析脚本头部的 `@name` / `@host` / `@note`。
+3. **改目录**：在 `scripts` 分支加一个文件、在 `manifest.json` 里加一条，别人的「刷新」
+   就能看到。
+
+```json
+[
+  {
+    "id": "sandbox-storage",
+    "name": "沙箱模式存储垫片",
+    "file": "sandbox-storage.js",
+    "hosts": ["*"],
+    "note": "说明文字，会显示在目录里",
+    "version": 1
+  }
+]
+```
+
+脚本头部可以带元数据，安装时自动读取：
+
+```js
+// @name  沙箱模式存储垫片
+// @host  example.com, *.example.com   （写 * 表示所有站点）
+// @note  这个脚本做什么
+```
+
+### 怎么执行
+
+- **直连模式**：后端在每个 HTML 文档里注入 `/_awp/plugins.js`，它带着 `data-awp-host`，
+  从 `localStorage` 里读出你装的脚本，按域名匹配后在页面里执行（`DOMContentLoaded` 之后）。
+- **沙箱（加密）模式**：iframe 是不透明源，读不到 `localStorage`，所以由前端把匹配到的
+  脚本源码**内联**进解密后的 HTML 头部，保证在站点自己的脚本之前执行。
+
+### 内置的两个脚本
+
+| 脚本 | 作用 |
+| --- | --- |
+| `sandbox-storage.js` | 沙箱模式下 `localStorage` / `sessionStorage` / `document.cookie` 会抛
+  `SecurityError`，这个脚本用内存实现补上，`indexedDB.open()` 的同步异常也会转成异步错误。 |
+| `sandbox-keep-shim.js` | 站点用 `document.open()` / `write()` 重写自己时垫片会一起消失，
+  这个脚本钩住重写动作、结束后补回去。 |
+
+## 沙箱模式为什么会白屏
+
+加密（沙箱）模式下页面来自 `iframe[srcdoc]`，它是一个**不透明源**：`localStorage`、
+`document.cookie`、`indexedDB` 全部抛 `SecurityError`。轻一点的站点会自己兜住，重的站点
+（PornHub、YouTube 这类）会在解析阶段直接挂掉，于是白屏。
+
+装 `sandbox-storage.js` 能救掉一大半。还有一类救不了：站点自己调 `location.reload()`。
+`about:srcdoc` 被 reload 之后是一个**空文档**，DOM 没了、iframe 还在，看起来就是一片白。
+`location` 是 unforgeable 的，页面里的脚本（包括我们注入的）都没法拦。
+
+所以前端加了一个看门狗：每份文档都带一个 `postMessage` 心跳，超过 5 秒没心跳就认定
+「页面自己刷新后空白」，顶栏下方弹出提示并给一个**「用直连模式重开」**按钮，一键换模式重开。
+直连模式有真实 origin，这类站点在那里是正常的（PornHub 实测：348 个条目、139 张图、17 个样式表）。
 ## 安全模型与已知限制
 
 - **密钥是唯一门槛**：拿到 API key 的人可以代理任意公网地址。请只分享给可信用户，

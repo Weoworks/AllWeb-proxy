@@ -143,6 +143,9 @@ function resolveTarget(event, req, skipClient) {
     if (known) { return remember(known); }
     var byRef = targetOf(req.referrer);
     if (byRef) { return remember(byRef); }
+    // skipClient also disables the client-URL fallback: opening the shell in a
+    // tab whose current URL is a /p/ page must not be sent back there.
+    if (skipClient) { return null; }
     if (!cid || !self.clients || !self.clients.get) { return null; }
     return self.clients.get(cid).then(function (client) {
       var t = remember(client ? targetOf(client.url) : null);

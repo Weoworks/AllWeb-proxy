@@ -42,6 +42,9 @@ type Config struct {
 	Documents        string
 	Serve            string
 	ContentBase      string
+	// ScriptsBase is the raw URL of the plugin catalogue (the scripts branch of
+	// the project repository). Users may also install a script by URL.
+	ScriptsBase string
 
 	GeneratedAPIKey bool
 	GeneratedSecret bool
@@ -173,6 +176,7 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&c.Documents, "documents", c.Documents, "document mode: direct (plain rewritten HTML), envelope (encrypted JSON only), both")
 	fs.StringVar(&c.Serve, "serve", c.Serve, "what to serve: all, frontend (UI only), backend (proxy + API only, no UI)")
 	fs.StringVar(&c.ContentBase, "content-base", c.ContentBase, "public base URL of the proxied content when it is served from another origin")
+	fs.StringVar(&c.ScriptsBase, "scripts-base", c.ScriptsBase, "base URL of the plugin catalogue (manifest.json + scripts)")
 
 	apiKey := fs.String("api-key", envStr("AWP_API_KEY", ""), "shared key required by the frontend (comma separated list for rotation)")
 	secret := fs.String("secret", envStr("AWP_SECRET", ""), "server secret used to derive session hashes and envelope keys")
@@ -235,6 +239,10 @@ func Load(args []string) (*Config, error) {
 		return nil, fmt.Errorf("invalid --serve %q (want all, frontend or backend)", c.Serve)
 	}
 	c.ContentBase = strings.TrimRight(strings.TrimSpace(c.ContentBase), "/")
+	if c.ScriptsBase == "" {
+		c.ScriptsBase = "https://raw.githubusercontent.com/Weoworks/AllWeb-proxy/scripts/"
+	}
+	c.ScriptsBase = strings.TrimRight(strings.TrimSpace(c.ScriptsBase), "/") + "/"
 
 	// Persistence defaults to <state-dir>/sessions.json; "off"/"none" disables it.
 	c.PersistFile = strings.TrimSpace(c.PersistFile)
