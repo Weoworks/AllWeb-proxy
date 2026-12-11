@@ -446,6 +446,12 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 | GET | `/api/session/{hash}` | 会话详情 |
 | DELETE | `/api/session/{hash}` | 结束会话 |
 | GET | `/api/sessions` | 当前 uid 的会话列表 |
+| GET | `/api/shares?uid=` | 该用户创建的分享链接（含最近访问与访问次数） |
+| DELETE | `/api/shares/{id}` | 按 id 撤销自己创建的链接 |
+| GET | `/api/admin/shares` | 全部分享链接（`X-Admin-Key`） |
+| DELETE | `/api/admin/shares/{id}` | 删除任意链接（`X-Admin-Key`） |
+| GET/PUT | `/api/admin/reaper` | 自动清理的开关与参数（`X-Admin-Key`） |
+| POST | `/api/admin/reap` | 立刻执行一次清理（`X-Admin-Key`） |
 | GET | `/api/scripts` | 读取插件目录（`--scripts-base` 下的 `manifest.json`，缓存 10 分钟） |
 | POST | `/api/scripts/fetch` | `{url}` → 服务端代下载脚本，返回源码 + sha256 + `@name/@host/@note` |
 | GET | `/api/session/{hash}/cookies` | 读取该会话的 Cookie（域 / 名字 / 值 / 路径 / 过期） |
@@ -600,6 +606,50 @@ hash = b64url( HMAC-SHA256(secret, "awp/v2/hash" | 0 | fp | 0 | url | 0 | nonce 
 | `sandbox-keep-shim.js` | 站点用 `document.open()` / `write()` 重写自己时垫片会一起消失，
   这个脚本钩住重写动作、结束后补回去。 |
 
+## 分享链接管理
+
+分享链接本身是无状态的（令牌自带签名），但服务端会**额外记一份台账**，
+存在 `state/shares.json`：创建时间、到期、最近访问、访问次数、是否带 Cookie 快照。
+台账只用于管理，删掉它不影响链接本身的校验。
+
+### 谁看得到什么
+
+| 接口 | 凭据 | 范围 |
+| --- | --- | --- |
+| `GET /api/shares?uid=…` | API key | 该 `uid` 创建的链接（`uid` 是过滤条件，不是凭据） |
+| `DELETE /api/shares/{id}` | API key | 按 id 撤销（前端「我的分享」用的就是它） |
+| `GET /api/admin/shares` | 管理员密钥 | **全部**链接 |
+| `DELETE /api/admin/shares/{id}` | 管理员密钥 | 删任意链接 |
+| `GET/PUT /api/admin/reaper` | 管理员密钥 | 自动清理的开关与参数 |
+| `POST /api/admin/reap` | 管理员密钥 | 立刻跑一次清理 |
+
+管理员密钥用 `--admin-key`（或 `AWP_ADMIN_KEY`）设置，走 `X-Admin-Key` 头；
+**没配置时整个管理接口关闭**（403），不会默认敞开。删除链接会同时做三件事：
+把令牌写进撤销表（旧链接立刻 410）、删掉 Cookie 快照、删掉背后的代理会话。
+
+### 自动清理
+
+默认**开启**：一条链接同时满足下面两个条件才会被清掉——
+
+1. **闲置**：`最近访问` 距今超过 `idleDays`（默认 7 天，创建后从未访问的按创建时间算）；
+2. **有效期还很长**：剩余有效期至少 `minRemainingDays`（默认 7 天），或者干脆是无限期链接。
+
+短命链接（比如 1 小时）不会被清，它们自己会过期；清理只针对"没人用、但还能活很久"的链接，
+避免它们一直挂在那里。清理同样是撤销语义：令牌进撤销表，旧链接立刻失效。
+
+后台每 10 分钟跑一次，顺手把访问计数落盘（访问本身只改内存，不写文件）。
+
+```bash
+# 关掉自动清理
+curl -sk -X PUT https://host:38080/api/admin/reaper \
+  -H "X-Admin-Key: $AWP_ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"enabled":false}'
+
+# 改成闲置 30 天才清，且只清剩余有效期超过 60 天的
+curl -sk -X PUT https://host:38080/api/admin/reaper \
+  -H "X-Admin-Key: $AWP_ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"enabled":true,"idleDays":30,"minRemainingDays":60}'
+```
 ## 沙箱模式为什么会白屏
 
 加密（沙箱）模式下页面来自 `iframe[srcdoc]`，它是一个**不透明源**：`localStorage`、

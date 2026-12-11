@@ -65,7 +65,7 @@ func run() error {
 		// Proxied documents reference the bootstrap script, so a backend-only
 		// deployment still has to serve it.
 		mux.Handle(web.BootPath, web.BootHandler())
-	mux.Handle(web.PluginsPath, web.PluginsHandler())
+		mux.Handle(web.PluginsPath, web.PluginsHandler())
 		// Direct mode relies on the worker to pull runtime URLs that escape the
 		// /p/ path space back in. Without it YouTube and reCAPTCHA render a shell.
 		mux.Handle(web.SWPath, web.SWHandler())
@@ -110,6 +110,11 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.ServeProxy() {
+		// Sweep abandoned share links and flush the visit counters.
+		go apiSrv.StartReaper(ctx, 10*time.Minute)
+	}
 
 	go store.SweepLoop(ctx, 5*time.Minute)
 	go store.PersistLoop(ctx, cfg.PersistFile, cfg.PersistInterval)

@@ -309,6 +309,29 @@
         <button class="btn danger" id="shareRevokeBtn">撤销</button>
       </div>
     </div>
+
+    <h3 class="modal-sub">我的分享 <button class="btn ghost small" id="shareRefreshBtn">刷新</button></h3>
+    <div id="shareMine"></div>
+
+    <h3 class="modal-sub">管理员</h3>
+    <div class="console-req">
+      <input id="adminKey" type="password" spellcheck="false" placeholder="管理员密钥（--admin-key）">
+      <button class="btn ghost" id="adminLoadBtn">查看全部分享</button>
+    </div>
+    <div id="adminShares"></div>
+    <div class="reaper-box hidden" id="reaperBox">
+      <label class="field check">
+        <input id="reaperEnabled" type="checkbox">
+        <span>自动清理长期没人访问、但有效期还很长的分享链接（默认开启）</span>
+      </label>
+      <div class="share-controls">
+        <label class="field">闲置天数<input id="reaperIdle" type="number" min="0" max="3650" value="7"></label>
+        <label class="field">剩余有效期至少（天）<input id="reaperRemain" type="number" min="0" max="3650" value="7"></label>
+        <button class="btn primary small" id="reaperSaveBtn">保存</button>
+        <button class="btn ghost small" id="reaperRunBtn">立即清理</button>
+      </div>
+      <div class="console-meta" id="reaperMeta"></div>
+    </div>
   </div>
 </div>
 

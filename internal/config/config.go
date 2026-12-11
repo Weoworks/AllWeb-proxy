@@ -45,6 +45,9 @@ type Config struct {
 	// ScriptsBase is the raw URL of the plugin catalogue (the scripts branch of
 	// the project repository). Users may also install a script by URL.
 	ScriptsBase string
+	// AdminKey unlocks the share management endpoints (list every link, delete
+	// any link, configure the reaper). Empty disables them.
+	AdminKey string
 
 	GeneratedAPIKey bool
 	GeneratedSecret bool
@@ -177,6 +180,7 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&c.Serve, "serve", c.Serve, "what to serve: all, frontend (UI only), backend (proxy + API only, no UI)")
 	fs.StringVar(&c.ContentBase, "content-base", c.ContentBase, "public base URL of the proxied content when it is served from another origin")
 	fs.StringVar(&c.ScriptsBase, "scripts-base", c.ScriptsBase, "base URL of the plugin catalogue (manifest.json + scripts)")
+	fs.StringVar(&c.AdminKey, "admin-key", envStr("AWP_ADMIN_KEY", c.AdminKey), "admin key for share management (empty disables the admin API)")
 
 	apiKey := fs.String("api-key", envStr("AWP_API_KEY", ""), "shared key required by the frontend (comma separated list for rotation)")
 	secret := fs.String("secret", envStr("AWP_SECRET", ""), "server secret used to derive session hashes and envelope keys")

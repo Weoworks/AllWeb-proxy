@@ -65,7 +65,9 @@
       'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
       'consoleBtn', 'cookieBtn', 'cookieModal', 'cookieMeta', 'cookieTable', 'cookieRefreshBtn',
       'cookiePullVaultBtn', 'cookieExportBtn', 'cookieClearBtn', 'cookieIO', 'cookieImportBtn',
-      'shareCookies', 'shareCustom', 'shareCustomValue', 'shareCustomUnit', 'scriptsBtn', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
+      'shareCookies', 'shareCustom', 'shareCustomValue', 'shareCustomUnit', 'scriptsBtn',
+      'shareMine', 'shareRefreshBtn', 'adminKey', 'adminLoadBtn', 'adminShares',
+      'reaperBox', 'reaperEnabled', 'reaperIdle', 'reaperRemain', 'reaperSaveBtn', 'reaperRunBtn', 'reaperMeta', 'scriptModal', 'scriptMeta', 'scriptUrl', 'scriptAddBtn',
       'scriptInstalled', 'scriptCatalog', 'scriptCatalogBtn',
       'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
@@ -1238,6 +1240,139 @@
     });
   }
 
+  /* ---------- share management ---------- */
+
+  function adminKey() {
+    try { return localStorage.getItem('awp.adminKey') || ''; } catch (e) { return ''; }
+  }
+
+  function setAdminKey(v) {
+    try { localStorage.setItem('awp.adminKey', v || ''); } catch (e) {}
+  }
+
+  function adminFetch(method, path, body) {
+    var be = activeBackend();
+    var key = String(el.adminKey.value || adminKey() || '').trim();
+    if (!be || !key) { return Promise.reject(new Error('先填管理员密钥')); }
+    setAdminKey(key);
+    var opt = { method: method, headers: { 'X-Admin-Key': key } };
+    if (body !== undefined) {
+      opt.headers['Content-Type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
+    return fetch(trimBase(be.base) + path, opt).then(function (res) {
+      return res.json().then(function (json) {
+        if (!res.ok || !json.ok) { throw new Error((json && json.error) || ('HTTP ' + res.status)); }
+        return json;
+      });
+    });
+  }
+
+  function shareWhen(row) {
+    if (row.never) { return '无限期'; }
+    try { return new Date(row.expiresAt * 1000).toLocaleString(); } catch (e) { return '-'; }
+  }
+
+  function shareIdle(row) {
+    var d = row.idleDays;
+    if (d == null) { return '-'; }
+    if (d < 1) { return '刚刚'; }
+    return Math.round(d) + ' 天前';
+  }
+
+  function renderShareRows(target, rows, mode) {
+    if (!rows || !rows.length) {
+      target.innerHTML = '<div class="console-meta">没有记录</div>';
+      return;
+    }
+    target.innerHTML = '<table class="console-table"><thead><tr><th>站点</th><th>到期</th><th>最近访问</th><th>访问</th><th></th></tr></thead><tbody>' +
+      rows.map(function (row) {
+        var id = escapeHtml(row.id);
+        var ops = '<button class="btn ghost small" data-share-open="' + id + '">打开</button> ' +
+          '<button class="btn danger small" data-share-del="' + id + '">删除</button>';
+        return '<tr><td class="mono">' + escapeHtml(row.host) + '</td>' +
+          '<td>' + escapeHtml(shareWhen(row)) + '</td>' +
+          '<td>' + escapeHtml(shareIdle(row)) + '</td>' +
+          '<td>' + (row.hits || 0) + '</td>' +
+          '<td>' + ops + '</td></tr>';
+      }).join('') + '</tbody></table>';
+    target.setAttribute('data-mode', mode);
+    target.setAttribute('data-rows', JSON.stringify(rows));
+  }
+
+  function loadMyShares() {
+    var be = activeBackend();
+    if (!be || !be.key) { el.shareMine.innerHTML = '<div class="console-meta">先配置后端</div>'; return; }
+    el.shareMine.innerHTML = '<div class="console-meta">读取中…</div>';
+    apiFetch(be, 'GET', '/api/shares?uid=' + encodeURIComponent(state.uid), null).then(function (res) {
+      renderShareRows(el.shareMine, res.shares || [], 'mine');
+    }).catch(function (err) {
+      el.shareMine.innerHTML = '<div class="console-meta">读取失败：' + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  function loadAdminShares() {
+    var be = activeBackend();
+    if (!be) { return; }
+    el.adminShares.innerHTML = '<div class="console-meta">读取中…</div>';
+    adminFetch('GET', '/api/admin/shares').then(function (res) {
+      renderShareRows(el.adminShares, res.shares || [], 'admin');
+      el.reaperBox.classList.remove('hidden');
+      if (res.reaper) {
+        el.reaperEnabled.checked = res.reaper.enabled !== false;
+        el.reaperIdle.value = res.reaper.idleDays;
+        el.reaperRemain.value = res.reaper.minRemainingDays;
+        el.reaperMeta.textContent = '自动清理：' + (res.reaper.enabled ? '开启' : '关闭') +
+          ' · 闲置 ' + res.reaper.idleDays + ' 天 · 剩余至少 ' + res.reaper.minRemainingDays + ' 天 · 共 ' + (res.count || 0) + ' 条';
+      }
+    }).catch(function (err) {
+      el.adminShares.innerHTML = '<div class="console-meta">' + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  function deleteShareRow(id, admin) {
+    var be = activeBackend();
+    if (!be) { return; }
+    var done = admin
+      ? adminFetch('DELETE', '/api/admin/shares/' + encodeURIComponent(id))
+      : apiFetch(be, 'DELETE', '/api/shares/' + encodeURIComponent(id), null);
+    done.then(function () {
+      log('warn', '已删除分享链接 ' + id);
+      loadMyShares();
+      if (admin) { loadAdminShares(); }
+    }).catch(function (err) { log('err', '删除分享失败: ' + err.message); });
+  }
+
+  function openShareRow(id, admin) {
+    var box = admin ? el.adminShares : el.shareMine;
+    var rows = JSON.parse(box.getAttribute('data-rows') || '[]');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) {
+        if (rows[i].link) { window.open(rows[i].link, '_blank', 'noopener'); }
+        return;
+      }
+    }
+  }
+
+  function saveReaper() {
+    adminFetch('PUT', '/api/admin/reaper', {
+      enabled: el.reaperEnabled.checked,
+      idleDays: parseInt(el.reaperIdle.value, 10) || 0,
+      minRemainingDays: parseInt(el.reaperRemain.value, 10) || 0
+    }).then(function (res) {
+      el.reaperMeta.textContent = '已保存：' + (res.enabled ? '开启' : '关闭') +
+        ' · 闲置 ' + res.idleDays + ' 天 · 剩余至少 ' + res.minRemainingDays + ' 天';
+    }).catch(function (err) { el.reaperMeta.textContent = '保存失败：' + err.message; });
+  }
+
+  function runReaper() {
+    adminFetch('POST', '/api/admin/reap').then(function (res) {
+      el.reaperMeta.textContent = '本次清理删除 ' + res.reaped + ' 条';
+      loadAdminShares();
+      loadMyShares();
+    }).catch(function (err) { el.reaperMeta.textContent = '清理失败：' + err.message; });
+  }
+
   /* ---------- blank frame watchdog ---------- */
 
   // A sandboxed document that reloads itself (location.reload inside
@@ -1700,6 +1835,9 @@
     el.shareResult.classList.add("hidden");
     el.shareMeta.textContent = "";
     el.shareLink.value = "";
+    el.adminKey.value = adminKey();
+    loadMyShares();
+    if (el.adminKey.value) { loadAdminShares(); }
     openModal("shareModal");
   }
 
@@ -1723,6 +1861,7 @@
     apiFetch(be, "POST", "/api/share", body).then(function (res) {
       state.shareLast = { token: res.token, link: res.link };
       el.shareLink.value = res.link;
+      loadMyShares();
       var when = res.never ? "永不过期" : "有效期至 " + shareExpiryText(res.expiresAt);
       el.shareMeta.textContent = when + " · 可访问 " + res.host + " 及其子域" +
         (res.cookies ? " · 已附带登录状态" : "");
@@ -1806,6 +1945,20 @@
     el.scriptsBtn.onclick = function () { openScripts(); };
     el.scriptAddBtn.onclick = function () { installFromUrl(); };
     el.scriptCatalogBtn.onclick = function () { loadCatalog(); };
+    el.shareRefreshBtn.onclick = function () { loadMyShares(); };
+    el.adminLoadBtn.onclick = function () { loadAdminShares(); };
+    el.reaperSaveBtn.onclick = function () { saveReaper(); };
+    el.reaperRunBtn.onclick = function () { runReaper(); };
+    [el.shareMine, el.adminShares].forEach(function (box) {
+      box.addEventListener('click', function (ev) {
+        var t = ev.target;
+        if (!t || !t.closest) { return; }
+        var del = t.closest('[data-share-del]');
+        if (del) { deleteShareRow(del.getAttribute('data-share-del'), box === el.adminShares); return; }
+        var open = t.closest('[data-share-open]');
+        if (open) { openShareRow(open.getAttribute('data-share-open'), box === el.adminShares); }
+      });
+    });
     el.shareTtl.onchange = function () {
       var custom = el.shareTtl.value === "custom";
       el.shareCustom.classList.toggle("hidden", !custom);

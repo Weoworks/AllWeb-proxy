@@ -33,6 +33,10 @@ type Server struct {
 	shares     *share.Registry
 	cookieBank *share.CookieBank
 	catalog    catalogCache
+	// shareStore tracks the links this server handed out, so they can be listed,
+	// revoked and reaped; reaper holds the automatic clean up settings.
+	shareStore *share.Store
+	reaper     *share.Reaper
 }
 
 // New builds the API server.
@@ -40,9 +44,19 @@ func New(cfg *config.Config, store *session.Store, p *proxy.Proxy, log *logx.Log
 	if shares == nil {
 		shares = share.NewRegistry("")
 	}
+	// An empty state dir keeps every store in memory: tests and a stateless run
+	// must not drop shares.json into the working directory.
+	stateFile := func(name string) string {
+		if strings.TrimSpace(cfg.StateDir) == "" {
+			return ""
+		}
+		return filepath.Join(cfg.StateDir, name)
+	}
 	return &Server{
 		cfg: cfg, store: store, proxy: p, guard: netguard.New(cfg.AllowPrivate), log: log, shares: shares,
-		cookieBank: share.NewCookieBank(filepath.Join(cfg.StateDir, "share-cookies.json")),
+		cookieBank: share.NewCookieBank(stateFile("share-cookies.json")),
+		shareStore: share.NewStore(stateFile("shares.json")),
+		reaper:     share.NewReaper(stateFile("reaper.json")),
 	}
 }
 
@@ -70,6 +84,16 @@ func (s *Server) Register(mux *http.ServeMux) {
 	inner.HandleFunc("GET /api/share/{token}", s.handleGetShare)
 	inner.HandleFunc("DELETE /api/share/{token}", s.authed(s.handleDeleteShare))
 	inner.HandleFunc("GET /s/{token}", s.handleSharePage)
+
+	// Share management: the API key lists the caller's own links; the admin key
+	// sees and deletes everything and configures the reaper.
+	inner.HandleFunc("GET /api/shares", s.authed(s.handleListShares))
+	inner.HandleFunc("DELETE /api/shares/{id}", s.authed(s.handleDeleteOwnShare))
+	inner.HandleFunc("GET /api/admin/shares", s.admin(s.handleAdminListShares))
+	inner.HandleFunc("DELETE /api/admin/shares/{id}", s.admin(s.handleAdminDeleteShare))
+	inner.HandleFunc("GET /api/admin/reaper", s.admin(s.handleGetReaper))
+	inner.HandleFunc("PUT /api/admin/reaper", s.admin(s.handlePutReaper))
+	inner.HandleFunc("POST /api/admin/reap", s.admin(s.handleReapNow))
 
 	mux.Handle("/api/", corsWrap(s.cfg.CORSOrigin, inner))
 	mux.Handle("/s/", inner)
@@ -577,6 +601,13 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request, key s
 			s.log.Warn("share cookie snapshot not persisted", "err", err.Error())
 		}
 	}
+	// Track the link so it can be listed, revoked and reaped later.
+	if err := s.shareStore.Put(share.Record{
+		ID: share.ID(token), Token: token, UID: uid, URL: target.String(), Host: target.Host,
+		Created: time.Now().Unix(), Exp: exp, LastSeen: time.Now().Unix(), Cookies: g.Cookie,
+	}); err != nil {
+		s.log.Warn("share record not persisted", "err", err.Error())
+	}
 	sess := s.ensureShareSession(g, token)
 	s.log.Info("share created", "hash", sess.Hash, "uid", uid, "target", target.String(),
 		"expires", g.ExpiresAt().Format(time.RFC3339))
@@ -621,6 +652,8 @@ func (s *Server) shareLink(r *http.Request, token string) string {
 // ensureShareSession recreates the session behind a grant. The hash is derived
 // from the grant, so every visitor of the same link lands on the same session.
 func (s *Server) ensureShareSession(g *share.Grant, token string) *session.Session {
+	// Every visit through /s/ or the share API counts as activity for the reaper.
+	s.shareStore.Touch(share.ID(token))
 	hash := secure.SessionHash([]byte(s.cfg.Secret), g.UID, g.URL, g.Nonce)
 	scheme := "https"
 	if u, err := url.Parse(g.URL); err == nil && u.Scheme != "" {
@@ -669,6 +702,7 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request, key s
 	s.store.Delete(hash)
 	// A revoked link must not leave the sharer's cookies lying around.
 	s.cookieBank.Delete(share.ID(token))
+	s.shareStore.Delete(share.ID(token))
 	s.log.Info("share revoked", "hash", hash, "uid", g.UID, "target", g.URL)
 	s.writeOK(w, map[string]any{"revoked": share.ID(token), "hash": hash})
 }

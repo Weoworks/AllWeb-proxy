@@ -15,6 +15,7 @@ const AWP = require(path.join(__dirname, '..', 'web', 'crypto.js'));
 const KEY = 'e2e-key-123';
 const SECRET = 'e2e-secret-456-0123456789';
 const UID = 'u_e2e';
+const ADMIN = 'e2e-admin-789';
 const BIN = process.argv[2] || path.join(__dirname, '..', 'tmp', 'awp.exe');
 
 let passed = 0;
@@ -243,6 +244,7 @@ async function main() {
   const serverLog = path.join(__dirname, '..', 'tmp', 'logs', 'e2e-server.log');
   const logFd = fs.openSync(serverLog, 'w');
   const child = spawn(BIN, ['--listen', '127.0.0.1:' + port, '--api-key', KEY, '--secret', SECRET,
+    '--admin-key', ADMIN,
     '--allow-private', '--state-dir', path.join(__dirname, '..', 'tmp', 'e2e-state'), '--log-level', 'warn',
     '--persist-interval', '1s'],
     { stdio: ['ignore', logFd, logFd] });
@@ -440,6 +442,61 @@ async function main() {
     const afterRevoke = await fetch(share.link);
     check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
 
+    console.log('== share management ==');
+    const managed = await (await fetch(base + '/api/share', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 3600 })
+    })).json();
+    const mine = await (await fetch(base + '/api/shares?uid=' + encodeURIComponent(UID), { headers: { 'X-Api-Key': KEY } })).json();
+    check('share list is filtered by uid', mine.count >= 1 && mine.shares.every(function (s) { return s.uid === UID; }), JSON.stringify(mine).slice(0, 140));
+    check('share list returns a usable link', mine.shares.some(function (s) { return typeof s.link === 'string' && s.link.indexOf('/s/') > 0; }), 'no link');
+    const noUid = await fetch(base + '/api/shares', { headers: { 'X-Api-Key': KEY } });
+    check('share list needs a uid', noUid.status === 400, 'status ' + noUid.status);
+    const otherUid = await (await fetch(base + '/api/shares?uid=nobody-else', { headers: { 'X-Api-Key': KEY } })).json();
+    check('another uid sees nothing', otherUid.count === 0, JSON.stringify(otherUid).slice(0, 100));
+
+    const adminNoKey = await fetch(base + '/api/admin/shares');
+    check('admin api rejects a missing key', adminNoKey.status === 401, 'status ' + adminNoKey.status);
+    const adminBadKey = await fetch(base + '/api/admin/shares', { headers: { 'X-Admin-Key': 'nope' } });
+    check('admin api rejects a wrong key', adminBadKey.status === 401, 'status ' + adminBadKey.status);
+    const adminAll = await (await fetch(base + '/api/admin/shares', { headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('admin sees every share', adminAll.count >= mine.count, 'count ' + adminAll.count);
+
+    const victim = mine.shares[0];
+    const delAdmin = await fetch(base + '/api/admin/shares/' + encodeURIComponent(victim.id), { method: 'DELETE', headers: { 'X-Admin-Key': ADMIN } });
+    check('admin can delete a share', delAdmin.status === 200, 'status ' + delAdmin.status);
+    check('deleted share stops working', (await fetch(victim.link)).status === 410, 'still alive');
+    check('deleted share leaves the list', (await (await fetch(base + '/api/shares?uid=' + encodeURIComponent(UID), { headers: { 'X-Api-Key': KEY } })).json()).shares.every(function (s) { return s.id !== victim.id; }), 'still listed');
+
+    console.log('== share reaper ==');
+    const reaperCfg = await (await fetch(base + '/api/admin/reaper', { headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('reaper is on by default', reaperCfg.enabled === true && reaperCfg.idleDays === 7 && reaperCfg.minRemainingDays === 7, JSON.stringify(reaperCfg).slice(0, 120));
+    const longShare = await (await fetch(base + '/api/share', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 30 * 86400 })
+    })).json();
+    const shortShare = await (await fetch(base + '/api/share', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 3600 })
+    })).json();
+    const cfgPut = await (await fetch(base + '/api/admin/reaper', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: true, idleDays: 0, minRemainingDays: 7 })
+    })).json();
+    check('reaper settings are writable', cfgPut.enabled === true && cfgPut.idleDays === 0, JSON.stringify(cfgPut).slice(0, 120));
+    const reap1 = await (await fetch(base + '/api/admin/reap', { method: 'POST', headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('reaper removes the abandoned long link', reap1.reaped >= 1 && (await fetch(longShare.link)).status === 410, JSON.stringify(reap1).slice(0, 120));
+    check('reaper keeps short lived links', (await fetch(shortShare.link)).status === 200, 'short link was reaped');
+    await fetch(base + '/api/admin/reaper', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: false })
+    });
+    const reapOff = await (await fetch(base + '/api/admin/reap', { method: 'POST', headers: { 'X-Admin-Key': ADMIN } })).json();
+    check('disabled reaper does nothing', reapOff.reaped === 0, JSON.stringify(reapOff).slice(0, 100));
+    await fetch(base + '/api/admin/reaper', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': ADMIN },
+      body: JSON.stringify({ enabled: true, idleDays: 7, minRemainingDays: 7 })
+    });
     console.log('== share ttl ==');
     const nowSec = Math.floor(Date.now() / 1000);
     const hoursShare = await (await fetch(base + '/api/share', {
