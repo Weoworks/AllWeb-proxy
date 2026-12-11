@@ -44,9 +44,10 @@ Expand-Archive allwebproxy_1.0.0_windows_amd64.zip -DestinationPath .
 ```
 
 ```bash
-# Docker
+# Docker（仓库里带了 Dockerfile）
+docker build -t allwebproxy .
 docker run -d --name allwebproxy -p 8080:8080 -v awp-state:/state \
-  ghcr.io/weoworks/allwebproxy:1.0.0 --listen 0.0.0.0:8080 --state-dir /state
+  allwebproxy --listen 0.0.0.0:8080 --state-dir /state
 ```
 
 ```bash
