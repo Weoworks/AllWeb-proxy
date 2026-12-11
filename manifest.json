@@ -1,0 +1,22 @@
+[
+  {
+    "id": "sandbox-storage",
+    "name": "沙箱模式存储垫片",
+    "file": "sandbox-storage.js",
+    "hosts": [
+      "*"
+    ],
+    "note": "加密（沙箱）模式下页面是不透明源，localStorage / sessionStorage / document.cookie 会抛 SecurityError，很多站点因此在解析阶段白屏。这个脚本用内存实现把它们补上。",
+    "version": 1
+  },
+  {
+    "id": "sandbox-keep-shim",
+    "name": "沙箱重写后再补垫片",
+    "file": "sandbox-keep-shim.js",
+    "hosts": [
+      "*"
+    ],
+    "note": "站点用 document.open()/write() 重写自己时，先前注入的垫片会一起消失。这个脚本钩住重写动作，重写完成后重新补一遍。",
+    "version": 1
+  }
+]
