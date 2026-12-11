@@ -51,6 +51,10 @@ type Grant struct {
 	Host  string `json:"h"`
 	Exp   int64  `json:"exp"`
 	Key   string `json:"k"`
+	// Cookie marks a link that also carries the sharer's cookie snapshot for
+	// Host, so the visitor sees the site logged in. The snapshot itself never
+	// travels inside the token: it is kept server side by share id.
+	Cookie bool `json:"c,omitempty"`
 }
 
 // ExpiresAt returns the expiry as a time.

@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"strconv"
+	"time"
 )
 
 const (
@@ -97,6 +99,33 @@ func SessionHash(secret []byte, uid, targetURL, nonce string) string {
 	m.Write([]byte(targetURL))
 	m.Write([]byte{0})
 	m.Write([]byte(nonce))
+	sum := m.Sum(nil)
+	return B64(sum[:HashBytes])
+}
+
+// DayBucket maps an instant onto the UTC day it belongs to.
+func DayBucket(t time.Time) int64 { return t.UTC().Unix() / 86400 }
+
+// SessionHashV2 derives the proxy identifier for one visit with two extra
+// inputs on top of V1:
+//
+//   - fp is a quantised browser fingerprint (no IP address), so a link cannot be
+//     replayed from a different browser profile;
+//   - bucket is the UTC day the link was minted, so an old link stops working
+//     after the grace day even if it leaked somewhere.
+//
+//	hash = b64url( HMAC-SHA256(secret, "awp/v2/hash" || 0 || fp || 0 || url || 0 || nonce || 0 || bucket)[:16] )
+func SessionHashV2(secret []byte, fp, targetURL, nonce string, bucket int64) string {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte("awp/v2/hash"))
+	m.Write([]byte{0})
+	m.Write([]byte(fp))
+	m.Write([]byte{0})
+	m.Write([]byte(targetURL))
+	m.Write([]byte{0})
+	m.Write([]byte(nonce))
+	m.Write([]byte{0})
+	m.Write([]byte(strconv.FormatInt(bucket, 10)))
 	sum := m.Sum(nil)
 	return B64(sum[:HashBytes])
 }

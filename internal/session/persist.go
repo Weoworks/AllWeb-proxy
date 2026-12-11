@@ -34,6 +34,8 @@ type Snapshot struct {
 	Schemes  map[string]string `json:"schemes,omitempty"`
 	Hosts    []string          `json:"hosts,omitempty"`
 	Cookies  []StoredCookie    `json:"cookies,omitempty"`
+	Fp       string            `json:"fp,omitempty"`
+	Bucket   int64             `json:"bucket,omitempty"`
 }
 
 type stateFile struct {
@@ -57,6 +59,8 @@ func (s *Session) Snapshot() Snapshot {
 		Schemes:  make(map[string]string, len(s.schemes)),
 		Hosts:    make([]string, 0, len(s.hosts)),
 		Cookies:  s.jar.Export(),
+		Fp:       s.Fp,
+		Bucket:   s.Bucket,
 	}
 	for k, v := range s.schemes {
 		sn.Schemes[k] = v
@@ -76,6 +80,8 @@ func sessionFromSnapshot(sn Snapshot) *Session {
 		Expires:  sn.Expires,
 		lastUsed: sn.LastUsed,
 		hits:     sn.Hits,
+		Fp:       sn.Fp,
+		Bucket:   sn.Bucket,
 		schemes:  map[string]string{},
 		hosts:    map[string]bool{},
 		jar:      NewJar(),

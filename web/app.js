@@ -28,6 +28,8 @@
     direct: true,
     proxyAll: true,
     loadTimer: 0,
+    fpPromise: null,
+    cookieList: [],
     swWait: {},
     directActive: false,
     info: {},
@@ -56,7 +58,10 @@
       'uidInput', 'trustedToggle', 'directToggle', 'proxyAllToggle', 'verboseToggle', 'saveSettingsBtn',
       'heroForm', 'heroInput', 'heroGoBtn', 'heroConsoleBtn', 'heroCryptoBtn',
       'heroManageBtn', 'brandHome', 'cryptoSection', 'consoleModal',
-      'consoleBtn', 'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
+      'consoleBtn', 'cookieBtn', 'cookieModal', 'cookieMeta', 'cookieTable', 'cookieRefreshBtn',
+      'cookiePullVaultBtn', 'cookieExportBtn', 'cookieClearBtn', 'cookieIO', 'cookieImportBtn',
+      'shareCookies',
+      'reqMethod', 'reqPath', 'reqSendBtn', 'reqBody', 'reqMeta', 'reqOut',
       'previewUrl', 'previewBtn', 'previewOut', 'shareBadge', 'shareBanner',
       'shareBannerText', 'shareBtn', 'shareModal', 'shareTarget', 'shareTtl',
       'shareCreateBtn', 'shareResult', 'shareMeta', 'shareLink', 'shareCopyBtn',
@@ -738,8 +743,13 @@
     setStatus('创建会话…', 'busy');
     log('debug', 'POST /api/session  ' + url);
 
-    return apiFetch(be, 'POST', '/api/session', { uid: state.uid, url: url }).then(function (res) {
+    return fingerprintOf().then(function (fp) {
+      return apiFetch(be, 'POST', '/api/session', { uid: state.uid, url: url, fp: fp });
+    }).then(function (res) {
       state.session = { hash: res.hash, proxyBase: res.proxyBase };
+      // Seed the fresh session with the cookies this browser already knows for
+      // that host (they live encrypted in localStorage, not on the server).
+      pushVaultCookies(res.hash, res.host);
       log('ok', '会话 ' + res.hash + ' → ' + res.url);
       setBadges(res.hash, state.trusted ? '同源模式' : '沙箱模式');
       return loadProxyUrl(res.entry, { push: true });
@@ -1198,6 +1208,224 @@
     });
   }
 
+  /* ---------- fingerprint ---------- */
+
+  // fingerprintOf quantises stable browser traits — never the IP — into one hex
+  // digest. It travels with every session/share request, so the server can bind
+  // the proxy URL to this browser profile and to the current day.
+  function fingerprintOf() {
+    if (state.fpPromise) { return state.fpPromise; }
+    state.fpPromise = new Promise(function (resolve) {
+      var parts = [];
+      var add = function (k, v) { try { parts.push(k + ':' + String(v)); } catch (e) {} };
+      add('ua', navigator.userAgent);
+      add('lang', navigator.languages ? navigator.languages.join(',') : navigator.language);
+      add('plat', navigator.platform || '');
+      add('cores', navigator.hardwareConcurrency || 0);
+      add('mem', navigator.deviceMemory || 0);
+      add('scr', screen.width + 'x' + screen.height + 'x' + screen.colorDepth);
+      add('dpr', window.devicePixelRatio || 1);
+      add('tz', new Date().getTimezoneOffset());
+      add('touch', navigator.maxTouchPoints || 0);
+      try {
+        var c = document.createElement('canvas');
+        c.width = 240; c.height = 60;
+        var g = c.getContext('2d');
+        g.textBaseline = 'top';
+        g.font = '16px Arial';
+        g.fillStyle = '#f60'; g.fillRect(0, 0, 120, 30);
+        g.fillStyle = '#069'; g.fillText('AllWebProxy fingerprint', 2, 15);
+        g.fillStyle = 'rgba(102,204,0,0.7)'; g.fillText('AllWebProxy fingerprint', 4, 17);
+        add('canvas', c.toDataURL().slice(-240));
+      } catch (e) {}
+      try {
+        var gl = document.createElement('canvas').getContext('webgl');
+        var dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+        if (dbg) {
+          add('gl', gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) + '/' + gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL));
+        }
+      } catch (e) {}
+      resolve(AWP.hex(AWP.sha256(AWP.utf8(parts.join('|')))));
+    });
+    return state.fpPromise;
+  }
+
+  /* ---------- browser cookie vault ---------- */
+
+  var VAULT_INFO = 'awp/v1/cookie-vault';
+
+  function vaultKey(be) {
+    return AWP.hkdf(AWP.utf8(String((be && be.key) || '')), AWP.utf8(VAULT_INFO), VAULT_INFO, 32);
+  }
+
+  function vaultLoad(be) {
+    if (!be || !be.key || !be.id) { return {}; }
+    try {
+      var raw = localStorage.getItem('awp.cookies.' + be.id);
+      if (!raw) { return {}; }
+      var parts = raw.split('.');
+      var pt = AWP.gcmDecrypt(vaultKey(be), AWP.b64uDecode(parts[0]), AWP.b64uDecode(parts[1]), AWP.utf8(VAULT_INFO));
+      return JSON.parse(AWP.fromUtf8(pt)) || {};
+    } catch (e) { return {}; }
+  }
+
+  function vaultSave(be, vault) {
+    if (!be || !be.key || !be.id) { return; }
+    try {
+      var sealed = AWP.gcmEncrypt(vaultKey(be), AWP.utf8(JSON.stringify(vault)), AWP.utf8(VAULT_INFO));
+      localStorage.setItem('awp.cookies.' + be.id,
+        AWP.b64uEncode(sealed.nonce) + '.' + AWP.b64uEncode(sealed.ct));
+    } catch (e) {}
+  }
+
+  function vaultRemember(be, host, list) {
+    if (!be || !host) { return; }
+    var vault = vaultLoad(be);
+    vault[host] = list;
+    vaultSave(be, vault);
+  }
+
+  function cookiesOf(hash) {
+    var be = activeBackend();
+    if (!be || !be.key) { return Promise.reject(new Error('没有可用的后端密钥')); }
+    return rawRequest(be, 'GET', '/api/session/' + hash + '/cookies', null).then(function (res) {
+      if (!res.json || !res.json.ok) { throw new Error((res.json && res.json.error) || ('HTTP ' + res.status)); }
+      return res.json;
+    });
+  }
+
+  function cookiesPush(hash, host, list) {
+    var be = activeBackend();
+    if (!be || !be.key) { return Promise.reject(new Error('没有可用的后端密钥')); }
+    return rawRequest(be, 'PUT', '/api/session/' + hash + '/cookies',
+      JSON.stringify({ host: host, cookies: list })).then(function (res) {
+        if (!res.json || !res.json.ok) { throw new Error((res.json && res.json.error) || ('HTTP ' + res.status)); }
+        return res.json;
+      });
+  }
+
+  // pushVaultCookies seeds a brand new session with what the browser remembers
+  // for that host, so a relaunch keeps the site logged in.
+  function pushVaultCookies(hash, host) {
+    if (state.share || !hash || !host) { return Promise.resolve(); }
+    var be = activeBackend();
+    if (!be || !be.key) { return Promise.resolve(); }
+    var list = vaultLoad(be)[host];
+    if (!list || !list.length) { return Promise.resolve(); }
+    return cookiesPush(hash, host, list).catch(function () {});
+  }
+
+  /* ---------- cookie panel ---------- */
+
+  function cookieHostNow() {
+    try {
+      if (state.current && state.current.upstream) { return new URL(state.current.upstream).host; }
+    } catch (e) {}
+    return '';
+  }
+
+  function renderCookies(data) {
+    var host = cookieHostNow();
+    var all = (data && data.cookies) || [];
+    el.cookieMeta.textContent = '共 ' + all.length + ' 条 · 站点 ' + all.map(function (c) { return c.domain; })
+      .filter(function (v, i, a) { return a.indexOf(v) === i; }).join(', ').slice(0, 120);
+    if (!all.length) { el.cookieTable.innerHTML = '<div class="console-meta">这个会话还没有 Cookie</div>'; return; }
+    var rows = all.map(function (c, i) {
+      var expRaw = String(c.expires || '');
+      var exp = (!expRaw || expRaw.indexOf('0001-01-01') === 0) ? '会话结束后失效' : new Date(expRaw).toLocaleString();
+      var val = String(c.value || '');
+      return '<tr><td class="mono">' + escapeHtml(c.domain) + '</td>' +
+        '<td class="mono">' + escapeHtml(c.name) + '</td>' +
+        '<td class="mono">' + escapeHtml(val.length > 24 ? val.slice(0, 24) + '…' : val) + '</td>' +
+        '<td class="mono">' + escapeHtml(c.path || '/') + '</td>' +
+        '<td class="mono">' + escapeHtml(exp) + '</td>' +
+        '<td><button class="btn ghost small" data-cookie-del="' + i + '">删除</button></td></tr>';
+    }).join('');
+    el.cookieTable.innerHTML = '<table class="console-table"><thead><tr><th>域</th><th>名字</th><th>值</th>' +
+      '<th>路径</th><th>过期</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+    state.cookieList = all;
+  }
+
+  function refreshCookies() {
+    var hash = state.session && state.session.hash;
+    if (state.share) { el.cookieMeta.textContent = '分享模式不能管理 Cookie'; el.cookieTable.innerHTML = ''; return; }
+    if (!hash) { el.cookieMeta.textContent = '先打开一个网址'; el.cookieTable.innerHTML = ''; return; }
+    el.cookieMeta.textContent = '读取中…';
+    cookiesOf(hash).then(function (data) {
+      renderCookies(data);
+      var be = activeBackend();
+      var host = cookieHostNow();
+      vaultRemember(be, host, (data.cookies || []).filter(function (c) {
+        return !host || c.domain === host || host.indexOf(c.domain) >= 0;
+      }));
+    }).catch(function (err) {
+      el.cookieMeta.textContent = '读取失败：' + err.message;
+    });
+  }
+
+  function openCookies() {
+    if (state.share) { setStatus('分享模式不能管理 Cookie', 'warn'); return; }
+    openModal('cookieModal');
+    refreshCookies();
+  }
+
+  // dropOneCookie rewrites the host's cookie list without one entry.
+  function dropOneCookie(index) {
+    var all = state.cookieList || [];
+    var victim = all[index];
+    if (!victim) { return; }
+    var rest = all.filter(function (c, i) { return i !== index; });
+    var host = victim.domain;
+    var same = rest.filter(function (c) { return c.domain === host; });
+    var hash = state.session && state.session.hash;
+    cookiesPush(hash, host, same).then(function () {
+      refreshCookies();
+      log('warn', '已删除 Cookie ' + victim.name + '@' + victim.domain);
+    }).catch(function (err) { el.cookieMeta.textContent = '删除失败：' + err.message; });
+  }
+
+  function clearCookiesHere() {
+    var hash = state.session && state.session.hash;
+    var host = cookieHostNow();
+    if (!hash || !host) { el.cookieMeta.textContent = '先打开一个网址'; return; }
+    var be = activeBackend();
+    rawRequest(be, 'DELETE', '/api/session/' + hash + '/cookies?host=' + encodeURIComponent(host), null)
+      .then(function () {
+        var vault = vaultLoad(be);
+        delete vault[host];
+        vaultSave(be, vault);
+        refreshCookies();
+      }).catch(function (err) { el.cookieMeta.textContent = '清空失败：' + err.message; });
+  }
+
+  function exportCookies() {
+    el.cookieIO.value = JSON.stringify(state.cookieList || [], null, 1);
+    el.cookieIO.focus();
+    el.cookieIO.select();
+    el.cookieMeta.textContent = '已导出到下面的文本框（Ctrl+C 复制）';
+  }
+
+  function importCookies() {
+    var raw = String(el.cookieIO.value || '').trim();
+    if (!raw) { el.cookieMeta.textContent = '先把 JSON 粘贴到文本框'; return; }
+    var list;
+    try {
+      list = JSON.parse(raw);
+      if (!Array.isArray(list)) { list = list.cookies || []; }
+    } catch (e) { el.cookieMeta.textContent = 'JSON 解析失败：' + e.message; return; }
+    var hash = state.session && state.session.hash;
+    if (!hash || !list.length) { el.cookieMeta.textContent = '先打开一个网址，并给出非空数组'; return; }
+    var byHost = {};
+    list.forEach(function (c) {
+      if (!c || !c.name || !c.domain) { return; }
+      (byHost[c.domain] = byHost[c.domain] || []).push(c);
+    });
+    var hosts = Object.keys(byHost);
+    Promise.all(hosts.map(function (h) { return cookiesPush(hash, h, byHost[h]); }))
+      .then(function () { refreshCookies(); el.cookieMeta.textContent = '已导入 ' + list.length + ' 条 Cookie'; })
+      .catch(function (err) { el.cookieMeta.textContent = '导入失败：' + err.message; });
+  }
+
   /* ---------- share link creation ---------- */
 
   function openShareModal() {
@@ -1225,11 +1453,17 @@
     el.shareResult.classList.remove("hidden");
     el.shareMeta.textContent = "生成中…";
     el.shareLink.value = "";
-    apiFetch(be, "POST", "/api/share", { uid: state.uid, url: target, ttl: ttl }).then(function (res) {
+    var body = { uid: state.uid, url: target, ttl: ttl };
+    if (el.shareCookies && el.shareCookies.checked) {
+      body.source = state.session && state.session.hash;
+      body.carryCookies = true;
+    }
+    apiFetch(be, "POST", "/api/share", body).then(function (res) {
       state.shareLast = { token: res.token, link: res.link };
       el.shareLink.value = res.link;
       el.shareMeta.textContent = "有效期至 " + shareExpiryText(res.expiresAt) +
-        " · 可访问 " + res.host + " 及其子域";
+        " · 可访问 " + res.host + " 及其子域" +
+        (res.cookies ? " · 已附带登录状态" : "");
       log("ok", "分享链接 " + res.link);
     }).catch(function (err) {
       el.shareMeta.textContent = "失败: " + err.message;
@@ -1306,6 +1540,30 @@
     el.heroManageBtn.onclick = function () { renderBackends(); openModal('manageModal'); };
     el.heroConsoleBtn.onclick = function () { openConsole(); };
     el.consoleBtn.onclick = function () { openConsole(); };
+    el.cookieBtn.onclick = function () { openCookies(); };
+    el.cookieRefreshBtn.onclick = function () { refreshCookies(); };
+    el.cookieExportBtn.onclick = function () { exportCookies(); };
+    el.cookieImportBtn.onclick = function () { importCookies(); };
+    el.cookieClearBtn.onclick = function () { clearCookiesHere(); };
+    el.cookieTable.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-cookie-del]') : null;
+      if (!btn) { return; }
+      dropOneCookie(parseInt(btn.getAttribute('data-cookie-del'), 10));
+    });
+    // The vault is the browser's own copy: restore it when the server jar is
+    // empty after a backend change or a restart.
+    el.cookiePullVaultBtn.onclick = function () {
+      var be = activeBackend();
+      var host = cookieHostNow();
+      var hash = state.session && state.session.hash;
+      if (!be || !host || !hash) { el.cookieMeta.textContent = '先打开一个网址'; return; }
+      var list = vaultLoad(be)[host];
+      if (!list || !list.length) { el.cookieMeta.textContent = '浏览器副本里没有这个站点的 Cookie'; return; }
+      cookiesPush(hash, host, list).then(function () {
+        refreshCookies();
+        el.cookieMeta.textContent = '已从浏览器副本恢复 ' + list.length + ' 条';
+      }).catch(function (err) { el.cookieMeta.textContent = '恢复失败：' + err.message; });
+    };
     el.shareBtn.onclick = function () { openShareModal(); };
     el.shareCreateBtn.onclick = function () { createShareLink(); };
     el.shareCopyBtn.onclick = function () { copyShareLink(); };

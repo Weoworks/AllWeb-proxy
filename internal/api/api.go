@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,12 +25,13 @@ import (
 
 // Server holds the dependencies of the control plane.
 type Server struct {
-	cfg    *config.Config
-	store  *session.Store
-	proxy  *proxy.Proxy
-	guard  *netguard.Guard
-	log    *logx.Logger
-	shares *share.Registry
+	cfg        *config.Config
+	store      *session.Store
+	proxy      *proxy.Proxy
+	guard      *netguard.Guard
+	log        *logx.Logger
+	shares     *share.Registry
+	cookieBank *share.CookieBank
 }
 
 // New builds the API server.
@@ -37,7 +39,10 @@ func New(cfg *config.Config, store *session.Store, p *proxy.Proxy, log *logx.Log
 	if shares == nil {
 		shares = share.NewRegistry("")
 	}
-	return &Server{cfg: cfg, store: store, proxy: p, guard: netguard.New(cfg.AllowPrivate), log: log, shares: shares}
+	return &Server{
+		cfg: cfg, store: store, proxy: p, guard: netguard.New(cfg.AllowPrivate), log: log, shares: shares,
+		cookieBank: share.NewCookieBank(filepath.Join(cfg.StateDir, "share-cookies.json")),
+	}
 }
 
 // Register mounts all control-plane routes on mux.
@@ -54,6 +59,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	inner.HandleFunc("GET /api/session/{hash}", s.authed(s.handleGetSession))
 	inner.HandleFunc("DELETE /api/session/{hash}", s.authed(s.handleDeleteSession))
 	inner.HandleFunc("GET /api/sessions", s.authed(s.handleListSessions))
+	inner.HandleFunc("GET /api/session/{hash}/cookies", s.authed(s.handleGetCookies))
+	inner.HandleFunc("PUT /api/session/{hash}/cookies", s.authed(s.handlePutCookies))
+	inner.HandleFunc("DELETE /api/session/{hash}/cookies", s.authed(s.handleDeleteCookies))
 	inner.HandleFunc("POST /api/verify", s.authed(s.handleVerify))
 	inner.HandleFunc("POST /api/share", s.authed(s.handleCreateShare))
 	inner.HandleFunc("GET /api/share/{token}", s.handleGetShare)
@@ -195,6 +203,10 @@ type createSessionRequest struct {
 	UID   string `json:"uid"`
 	URL   string `json:"url"`
 	Nonce string `json:"nonce"`
+	// Fp is the quantised browser fingerprint (hex, no IP address). When it is
+	// present the session hash binds to it and to the UTC day, which makes a
+	// leaked link useless from another browser profile and after the grace day.
+	Fp string `json:"fp"`
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, key string) {
@@ -229,8 +241,23 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, key
 			nonce = strconv.FormatInt(time.Now().UnixNano(), 36)
 		}
 	}
-	hash := secure.SessionHash([]byte(s.cfg.Secret), uid, target.String(), nonce)
+	fp, err := normalizeFingerprint(req.Fp)
+	if err != nil {
+		s.writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var hash string
+	var bucket int64
+	if fp != "" {
+		bucket = secure.DayBucket(time.Now())
+		hash = secure.SessionHashV2([]byte(s.cfg.Secret), fp, target.String(), nonce, bucket)
+	} else {
+		hash = secure.SessionHash([]byte(s.cfg.Secret), uid, target.String(), nonce)
+	}
 	sess := s.store.Create(hash, uid, target.String(), target.Scheme, target.Host)
+	if fp != "" {
+		sess.SetFingerprint(fp, bucket)
+	}
 	base := s.proxy.BaseURL(r)
 	entry := proxyEntry(base, hash, target)
 	s.log.Info("session created", "hash", hash, "uid", uid, "target", target.String())
@@ -243,7 +270,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, key
 		"proxyBase": base + "/p/" + hash + "/",
 		"entry":     entry,
 		"expiresAt": sess.Expires.Unix(),
+		"bucket":    bucket,
+		"bound":     fp != "",
 	})
+}
+
+// normalizeFingerprint validates the browser fingerprint a page sends: lower
+// case hex, 16..128 characters. An empty value means the client does not send
+// one, in which case the legacy (uid based) hash is used.
+func normalizeFingerprint(raw string) (string, error) {
+	fp := strings.ToLower(strings.TrimSpace(raw))
+	if fp == "" {
+		return "", nil
+	}
+	if len(fp) < 16 || len(fp) > 128 {
+		return "", errString("fp must be 16..128 hex characters")
+	}
+	for _, c := range fp {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", errString("fp must be hex")
+		}
+	}
+	return fp, nil
 }
 
 func normalizeTarget(raw string) (*url.URL, error) {
@@ -331,6 +379,91 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request, key string
 
 // ---- share links ---------------------------------------------------------
 
+func toShareCookies(in []session.StoredCookie) []share.Cookie {
+	out := make([]share.Cookie, 0, len(in))
+	for _, c := range in {
+		out = append(out, share.Cookie{
+			Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path,
+			Expires: c.Expires, MaxAge: c.MaxAge, Secure: c.Secure,
+			HTTPOnly: c.HTTPOnly, HostOnly: c.HostOnly,
+		})
+	}
+	return out
+}
+
+func fromShareCookies(in []share.Cookie) []session.StoredCookie {
+	out := make([]session.StoredCookie, 0, len(in))
+	for _, c := range in {
+		out = append(out, session.StoredCookie{
+			Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path,
+			Expires: c.Expires, MaxAge: c.MaxAge, Secure: c.Secure,
+			HTTPOnly: c.HTTPOnly, HostOnly: c.HostOnly,
+		})
+	}
+	return out
+}
+
+type cookiePutRequest struct {
+	Host    string                 `json:"host"`
+	Cookies []session.StoredCookie `json:"cookies"`
+}
+
+// handleGetCookies exposes the session cookie jar to the owner of the API key.
+// The browser-side vault uses it to show what a site stored and to carry those
+// cookies to another backend or device.
+func (s *Server) handleGetCookies(w http.ResponseWriter, r *http.Request, key string) {
+	sess := s.store.Peek(r.PathValue("hash"))
+	if sess == nil {
+		s.writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	jar := sess.Jar()
+	s.writeOK(w, map[string]any{
+		"hosts":   jar.Hosts(),
+		"cookies": jar.Export(),
+	})
+}
+
+func (s *Server) handlePutCookies(w http.ResponseWriter, r *http.Request, key string) {
+	sess := s.store.Peek(r.PathValue("hash"))
+	if sess == nil {
+		s.writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	var req cookiePutRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		s.writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		s.writeErr(w, http.StatusBadRequest, "host is required")
+		return
+	}
+	if len(req.Cookies) > 200 {
+		s.writeErr(w, http.StatusBadRequest, "too many cookies")
+		return
+	}
+	sess.Jar().ReplaceHost(host, req.Cookies)
+	s.writeOK(w, map[string]any{"host": host, "count": len(req.Cookies)})
+}
+
+func (s *Server) handleDeleteCookies(w http.ResponseWriter, r *http.Request, key string) {
+	sess := s.store.Peek(r.PathValue("hash"))
+	if sess == nil {
+		s.writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
+	if host == "" {
+		sess.Jar().Clear()
+		s.writeOK(w, map[string]any{"cleared": true})
+		return
+	}
+	removed := sess.Jar().DeleteHost(host)
+	s.writeOK(w, map[string]any{"host": host, "removed": removed})
+}
+
 // proxyEntry builds the first proxy URL of a session for a target.
 func proxyEntry(base, hash string, target *url.URL) string {
 	entry := base + "/p/" + hash + "/" + target.Host + target.EscapedPath()
@@ -345,6 +478,10 @@ type createShareRequest struct {
 	URL   string `json:"url"`
 	TTL   int64  `json:"ttl"`
 	Nonce string `json:"nonce"`
+	// Source is the sharer's live session hash; used to snapshot its cookies
+	// when Carry is set.
+	Source string `json:"source"`
+	Carry  bool   `json:"carryCookies"`
 }
 
 func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request, key string) {
@@ -395,20 +532,41 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request, key s
 		return
 	}
 	g := &share.Grant{
-		V:     share.Version,
-		UID:   uid,
-		URL:   target.String(),
-		Nonce: nonce,
-		Host:  target.Host,
-		Exp:   time.Now().Add(ttl).Unix(),
-		Key:   linkKey,
+		V:      share.Version,
+		UID:    uid,
+		URL:    target.String(),
+		Nonce:  nonce,
+		Host:   target.Host,
+		Exp:    time.Now().Add(ttl).Unix(),
+		Key:    linkKey,
+		Cookie: req.Carry,
 	}
 	token, err := g.Encode([]byte(s.cfg.Secret))
 	if err != nil {
 		s.writeErr(w, http.StatusInternalServerError, "cannot sign share link")
 		return
 	}
-	sess := s.ensureShareSession(g)
+	if g.Cookie {
+		source := strings.TrimSpace(req.Source)
+		if source == "" {
+			s.writeErr(w, http.StatusBadRequest, "carryCookies needs the source session hash")
+			return
+		}
+		src := s.store.Peek(source)
+		if src == nil {
+			s.writeErr(w, http.StatusNotFound, "source session unknown or expired")
+			return
+		}
+		snap := toShareCookies(src.Jar().SnapshotHost(g.Host))
+		if len(snap) == 0 {
+			s.writeErr(w, http.StatusBadRequest, "this session has no cookies for "+g.Host)
+			return
+		}
+		if err := s.cookieBank.Save(share.ID(token), g.Host, snap, g.ExpiresAt()); err != nil {
+			s.log.Warn("share cookie snapshot not persisted", "err", err.Error())
+		}
+	}
+	sess := s.ensureShareSession(g, token)
 	s.log.Info("share created", "hash", sess.Hash, "uid", uid, "target", target.String(),
 		"expires", g.ExpiresAt().Format(time.RFC3339))
 	out := s.shareInfo(r, g, sess, token)
@@ -432,6 +590,7 @@ func (s *Server) shareInfo(r *http.Request, g *share.Grant, sess *session.Sessio
 		"proxyBase": base + "/p/" + sess.Hash + "/",
 		"entry":     entry,
 		"expiresAt": g.Exp,
+		"cookies":   g.Cookie,
 		"link":      s.shareLink(r, token),
 		"share": map[string]any{
 			"token":     token,
@@ -449,13 +608,19 @@ func (s *Server) shareLink(r *http.Request, token string) string {
 
 // ensureShareSession recreates the session behind a grant. The hash is derived
 // from the grant, so every visitor of the same link lands on the same session.
-func (s *Server) ensureShareSession(g *share.Grant) *session.Session {
+func (s *Server) ensureShareSession(g *share.Grant, token string) *session.Session {
 	hash := secure.SessionHash([]byte(s.cfg.Secret), g.UID, g.URL, g.Nonce)
 	scheme := "https"
 	if u, err := url.Parse(g.URL); err == nil && u.Scheme != "" {
 		scheme = u.Scheme
 	}
-	return s.store.CreateShared(hash, g.UID, g.URL, scheme, g.Host, g.Key, g.ExpiresAt())
+	sess := s.store.CreateShared(hash, g.UID, g.URL, scheme, g.Host, g.Key, g.ExpiresAt())
+	if g.Cookie && len(sess.Jar().SnapshotHost(g.Host)) == 0 {
+		if snap := s.cookieBank.Load(share.ID(token)); len(snap) > 0 {
+			sess.Jar().ReplaceHost(g.Host, fromShareCookies(snap))
+		}
+	}
+	return sess
 }
 
 func (s *Server) handleGetShare(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +634,7 @@ func (s *Server) handleGetShare(w http.ResponseWriter, r *http.Request) {
 		s.writeShareErr(w, share.ErrRevoked)
 		return
 	}
-	sess := s.ensureShareSession(g)
+	sess := s.ensureShareSession(g, token)
 	s.writeOK(w, s.shareInfo(r, g, sess, token))
 }
 
@@ -485,6 +650,8 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request, key s
 	}
 	hash := secure.SessionHash([]byte(s.cfg.Secret), g.UID, g.URL, g.Nonce)
 	s.store.Delete(hash)
+	// A revoked link must not leave the sharer's cookies lying around.
+	s.cookieBank.Delete(share.ID(token))
 	s.log.Info("share revoked", "hash", hash, "uid", g.UID, "target", g.URL)
 	s.writeOK(w, map[string]any{"revoked": share.ID(token), "hash": hash})
 }
@@ -506,7 +673,7 @@ func (s *Server) handleSharePage(w http.ResponseWriter, r *http.Request) {
 		s.writeSharePage(w, http.StatusGone, web.ShareError("分享链接已被撤销", "分享者收回了这个链接。"))
 		return
 	}
-	sess := s.ensureShareSession(g)
+	sess := s.ensureShareSession(g, token)
 	if !s.cfg.ServeUI() {
 		// A backend-only deployment has no app shell: send the visitor
 		// straight to the proxied entry document instead.

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"allwebproxy/internal/secure"
 )
 
 // Session is one user visit of one site.
@@ -23,6 +25,12 @@ type Session struct {
 	ShareHost string    `json:"shareHost,omitempty"`
 	ShareKey  string    `json:"shareKey,omitempty"`
 	ShareExp  time.Time `json:"shareExp,omitempty"`
+
+	// Fp is the quantised browser fingerprint the link was minted for (empty
+	// for links created before fingerprints existed) and Bucket is the UTC day
+	// it was minted on; a link stops working after its grace day.
+	Fp     string `json:"fp,omitempty"`
+	Bucket int64  `json:"bucket,omitempty"`
 
 	mu       sync.Mutex
 	lastUsed time.Time
@@ -50,6 +58,34 @@ func newSession(hash, uid, startURL string, ttl time.Duration, scheme, host stri
 		s.hosts[strings.ToLower(host)] = true
 	}
 	return s
+}
+
+// SetFingerprint records which browser profile the link belongs to.
+func (s *Session) SetFingerprint(fp string, bucket int64) {
+	s.mu.Lock()
+	s.Fp = fp
+	s.Bucket = bucket
+	s.mu.Unlock()
+}
+
+// Fingerprint returns the bound fingerprint and its day bucket (0 when the
+// link was not bound).
+func (s *Session) Fingerprint() (string, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Fp, s.Bucket
+}
+
+// Rotated reports whether the day bucket of this link is older than one grace
+// day, i.e. the link should no longer be accepted.
+func (s *Session) Rotated(now time.Time, graceDays int64) bool {
+	s.mu.Lock()
+	bucket := s.Bucket
+	s.mu.Unlock()
+	if bucket <= 0 {
+		return false
+	}
+	return secure.DayBucket(now)-bucket > graceDays
 }
 
 // Touch refreshes the idle timer and returns the hit count.

@@ -446,6 +446,9 @@ opaque origin，于是 `location.origin` 判断、Cookie、localStorage、Servic
 | GET | `/api/session/{hash}` | 会话详情 |
 | DELETE | `/api/session/{hash}` | 结束会话 |
 | GET | `/api/sessions` | 当前 uid 的会话列表 |
+| GET | `/api/session/{hash}/cookies` | 读取该会话的 Cookie（域 / 名字 / 值 / 路径 / 过期） |
+| PUT | `/api/session/{hash}/cookies` | `{host,cookies[]}` → 用浏览器副本覆盖该域名的 Cookie |
+| DELETE | `/api/session/{hash}/cookies?host=` | 清空该域名的 Cookie（不带 host 则全部清空） |
 | POST | `/api/verify` | 校验密钥是否正确 |
 | ANY | `/p/{hash}/{host}/{path}` | 代理入口；带 `X-Awp-Mode: envelope` 时返回加密信封 |
 | GET | `/p/{hash}/{host}/{path}` + `Upgrade: websocket` | WebSocket 隧道（不需要 API key，hash 本身即凭证） |
@@ -493,6 +496,52 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
   站点，但不能拿它当通用代理去逛别的网站。不带 `Sec-Fetch-*` 的脚本/curl 请求一律按
   导航处理，直接 403。
 
+## Cookie 与分享登录状态
+
+### 浏览器端 Cookie 保管（加密副本）
+
+后端仍然按会话保存 Cookie（`sessions.json`），但前端会再存一份**加密副本**到
+`localStorage`：密钥由当前后端的 API key 经 HKDF 派生（`awp/v1/cookie-vault`），
+所以换后端、换设备时可以用「导出 / 导入」搬走，而明文永远不会落进磁盘。
+
+- 打开同名站点时，前端先把副本里的 Cookie 推给新会话（`PUT /api/session/{hash}/cookies`），
+  站点保持登录状态；
+- 顶栏「Cookie」面板可以看到当前会话的全部 Cookie（域 / 名字 / 值 / 路径 / 过期），
+  逐条删除、按站点清空、导出 JSON、粘贴导入；
+- 副本丢失（清过浏览器数据）时可以点「从浏览器副本恢复」反向灌回服务器会话。
+
+### 分享链接携带登录状态
+
+创建分享链接时可以勾「附带我的登录状态」：服务端把**当前会话里该站点域名的 Cookie**
+做一份快照，按分享 id 存到 `state/share-cookies.json`，访客的会话建立时注入。
+
+- 快照只包含被分享站点（及其父域）的 Cookie，访客看不到值，也拿不到别的站点；
+- 快照有效期与链接一致，**撤销链接会同时删掉快照**；
+- 没有该站点 Cookie 时会直接报错，不会生成一个“看起来带了但其实是空”的链接。
+
+## 链接保密：指纹 + 日桶
+
+直连模式的 `/p/{hash}/…` 本身就是凭证，所以 hash 必须难以猜测、也不该长期有效。
+现在（v2）hash 的输入除了服务端 secret、目标网址和随机 nonce，还多了两项：
+
+```
+hash = b64url( HMAC-SHA256(secret, "awp/v2/hash" | 0 | fp | 0 | url | 0 | nonce | 0 | bucket )[:16] )
+```
+
+- **fp（浏览器特征码）**：前端把 UA / 语言 / 平台 / 屏幕与像素比 / 时区偏移 / 触点数 /
+  canvas 渲染摘要 / WebGL renderer 字符串量化后取 SHA-256（**不含 IP**）。同一份链接在
+  别的浏览器配置里算不出同一个 hash，撞库也就无从下手；
+- **bucket（UTC 日桶）**：`floor(unix/86400)`。链接只在当天及次日（宽限 1 天）可用，
+  之后再访问返回 `410 Gone`，旧书签最多再活一天；
+- 能带请求头的通道（envelope、API）还会校验 `X-Awp-Fp`，不匹配直接 `403`；
+- 直连模式的请求没有自定义头，此时**路径本身就是能力**：它的 128 位 HMAC 已经混入了 fp
+  与日桶，泄露后也只在宽限期内、只对一个浏览器配置有效。
+
+代价与限制：
+
+- 浏览器大版本更新、字体/渲染路径变化都会让 fp 变化，表现为**旧链接失效**（重新打开一次即可）；
+- 指纹是概率性的，不做跨站跟踪、不上报服务端以外的地方；
+- 链接的生命周期现在是 `min(会话 TTL, 日桶宽限)`，长书签请重新生成。
 ## 安全模型与已知限制
 
 - **密钥是唯一门槛**：拿到 API key 的人可以代理任意公网地址。请只分享给可信用户，
@@ -504,6 +553,8 @@ POST /api/share      {"uid":"u_x","url":"https://example.com/","ttl":86400}
   都能看到内容；需要链路保密就把后端设成 `--documents=envelope`。另外直连页面
   与外壳同源时能读到外壳的 localStorage（里面有 API key），在意就用 `--serve=frontend`
   把外壳放到别的源，或用 `--content-base` 把内容放到别的域名。
+- **指纹可能失效**：特征码由浏览器渲染细节派生，升级浏览器、改字体、换显卡驱动都可能改变它，
+  表现为旧代理链接 403/410；重新打开一次网址即可拿到新链接。
 - **代理 URL 即凭证（直连）**：浏览器没法给页面请求加自定义头，所以直连模式的 `/p/`
   不再要求 API key，谁拿到 URL 谁就能用这个会话；文档响应带 `Referrer-Policy: same-origin`
   避免 hash 顺着 Referer 漏给第三方。

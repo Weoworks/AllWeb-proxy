@@ -144,6 +144,97 @@ func (j *Jar) Cookies(host, path string) []*http.Cookie {
 	return out
 }
 
+// cookieHostMatch reports whether a stored cookie domain belongs to host.
+func cookieHostMatch(host, domain string) bool {
+	host = strings.ToLower(hostonlyArgs(host))
+	domain = strings.ToLower(strings.TrimPrefix(domain, "."))
+	if domain == "" {
+		return false
+	}
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+func hostonlyArgs(host string) string { return hostOnly(host) }
+
+// SnapshotHost copies the live cookies that belong to host (including parent
+// domains), which is what the cookie panel shows and what a share link can
+// carry.
+func (j *Jar) SnapshotHost(host string) []StoredCookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	now := time.Now()
+	out := make([]StoredCookie, 0, len(j.entries))
+	for _, e := range j.entries {
+		if e.expired(now) || !cookieHostMatch(host, e.Domain) {
+			continue
+		}
+		out = append(out, StoredCookie{
+			Name: e.Name, Value: e.Value, Domain: e.Domain, Path: e.Path,
+			Expires: e.Expires, MaxAge: e.MaxAge, Secure: e.Secure,
+			HTTPOnly: e.HTTPOnly, HostOnly: e.HostOnly,
+		})
+	}
+	return out
+}
+
+// ReplaceHost replaces every stored cookie that belongs to host with the given
+// set. The browser-side vault uses it to push what the user edited.
+func (j *Jar) ReplaceHost(host string, in []StoredCookie) {
+	j.mu.Lock()
+	now := time.Now()
+	out := j.entries[:0]
+	for _, e := range j.entries {
+		if cookieHostMatch(host, e.Domain) {
+			continue
+		}
+		if !e.expired(now) {
+			out = append(out, e)
+		}
+	}
+	j.entries = out
+	j.mu.Unlock()
+	j.Import(in)
+}
+
+// DeleteHost drops every cookie that belongs to host.
+func (j *Jar) DeleteHost(host string) int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	now := time.Now()
+	out := j.entries[:0]
+	removed := 0
+	for _, e := range j.entries {
+		if cookieHostMatch(host, e.Domain) {
+			removed++
+			continue
+		}
+		if !e.expired(now) {
+			out = append(out, e)
+		}
+	}
+	j.entries = out
+	return removed
+}
+
+// Hosts lists the distinct cookie domains currently stored.
+func (j *Jar) Hosts() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	now := time.Now()
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range j.entries {
+		if e.expired(now) {
+			continue
+		}
+		if !seen[e.Domain] {
+			seen[e.Domain] = true
+			out = append(out, e.Domain)
+		}
+	}
+	return out
+}
+
 // Len reports how many live cookies are stored.
 func (j *Jar) Len() int {
 	j.mu.Lock()

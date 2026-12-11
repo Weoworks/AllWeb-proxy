@@ -440,6 +440,42 @@ async function main() {
     const afterRevoke = await fetch(share.link);
     check('revoked share link is gone', afterRevoke.status === 410, 'status ' + afterRevoke.status);
 
+    console.log('== cookies ==');
+    const ck = await createSession(base, KEY, UID, 'http://' + hostA + '/');
+    const ckHash = ck.body.hash;
+    await fetch(base + '/p/' + ckHash + '/' + hostA + '/setcookie', { headers: { 'X-Api-Key': KEY } });
+    const ckList = await (await fetch(base + '/api/session/' + ckHash + '/cookies', { headers: { 'X-Api-Key': KEY } })).json();
+    check('cookie jar is readable by its owner', (ckList.cookies || []).some(function (c) { return c.name === 'sid'; }), JSON.stringify(ckList).slice(0, 160));
+    const putRes = await fetch(base + '/api/session/' + ckHash + '/cookies', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ host: hostA, cookies: [{ name: 'vault', value: 'from-browser', domain: '127.0.0.1', path: '/' }] })
+    });
+    check('cookie jar accepts a browser-side push', putRes.status === 200, 'status ' + putRes.status);
+    const echoVault = await (await fetch(base + '/p/' + ckHash + '/' + hostA + '/echo-cookie', { headers: { 'X-Api-Key': KEY } })).text();
+    check('pushed cookie reaches upstream', echoVault.indexOf('vault=from-browser') >= 0, echoVault.slice(0, 120));
+    const delRes = await fetch(base + '/api/session/' + ckHash + '/cookies?host=' + encodeURIComponent(hostA), { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
+    const delBody = await delRes.json();
+    check('cookies can be cleared per host', delRes.status === 200 && delBody.removed > 0, JSON.stringify(delBody).slice(0, 120));
+
+    console.log('== share cookies ==');
+    const srcSess = await createSession(base, KEY, UID, 'http://' + hostA + '/');
+    await fetch(base + '/p/' + srcSess.body.hash + '/' + hostA + '/setcookie', { headers: { 'X-Api-Key': KEY } });
+    const carryShareRes = await fetch(base + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Api-Key': KEY },
+      body: JSON.stringify({ uid: UID, url: 'http://' + hostA + '/', ttl: 600, source: srcSess.body.hash, carryCookies: true })
+    });
+    const carryShare = await carryShareRes.json();
+    check('share link can carry the sharer cookies', carryShareRes.status === 200 && carryShare.cookies === true, JSON.stringify(carryShare).slice(0, 160));
+    const shareCookieEcho = await fetch(carryShare.entry + 'echo-cookie', {
+      headers: { 'X-Awp-Mode': 'envelope', 'X-Awp-Uid': UID, 'X-Awp-Share': carryShare.share.secret }
+    });
+    const shareCookieEnv = shareCookieEcho.status === 200 ? await shareCookieEcho.json() : null;
+    check('share visitor inherits the sharer cookie', !!shareCookieEnv && open(shareCookieEnv, carryShare.share.secret).indexOf('sid=abc123') >= 0, 'status ' + shareCookieEcho.status);
+    await fetch(base + '/api/share/' + carryShare.token, { method: 'DELETE', headers: { 'X-Api-Key': KEY } });
+    const afterRevokeShare = await fetch(carryShare.link);
+    check('revoked share drops its cookie snapshot', afterRevokeShare.status === 410, 'status ' + afterRevokeShare.status);
     console.log('== backend only ==');
     const bport = await freePort();
     const bbase = 'http://127.0.0.1:' + bport;

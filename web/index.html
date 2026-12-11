@@ -27,6 +27,7 @@
       <button class="btn ghost" id="manageBtn" title="管理后端">管理</button>
       <button class="btn ghost" id="settingsBtn" title="设置">设置</button>
       <button class="btn ghost" id="consoleBtn" title="后端控制台">控制台</button>
+      <button class="btn ghost" id="cookieBtn" title="Cookie 管理">Cookie</button>
       <button class="btn ghost" id="logBtn" title="日志">日志</button>
     </div>
   </header>
@@ -278,6 +279,10 @@
       </label>
       <button class="btn primary" id="shareCreateBtn">生成链接</button>
     </div>
+    <label class="field check">
+      <input id="shareCookies" type="checkbox">
+      <span>附带我的登录状态（只带该站点域名的 Cookie，访客看不到值，链接失效即清掉）</span>
+    </label>
     <div class="share-result hidden" id="shareResult">
       <div class="console-meta" id="shareMeta"></div>
       <div class="console-req">
@@ -288,6 +293,33 @@
         <button class="btn ghost" id="shareOpenBtn">打开</button>
         <button class="btn danger" id="shareRevokeBtn">撤销</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- cookies -->
+<div class="modal hidden" id="cookieModal">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>Cookie 管理</h2>
+      <button class="icon-btn" data-close="cookieModal">&#10005;</button>
+    </div>
+    <p class="modal-note">
+      这些 Cookie 存在后端的这个会话里，打开同名站点时会自动带上。浏览器里另有一份加密副本
+      （用当前后端密钥派生），换后端或换设备时可以导出/导入。
+    </p>
+    <div class="console-meta" id="cookieMeta">还没有打开的会话</div>
+    <div id="cookieTable"></div>
+    <div class="row actions">
+      <button class="btn ghost small" id="cookieRefreshBtn">刷新</button>
+      <button class="btn ghost small" id="cookiePullVaultBtn">从浏览器副本恢复</button>
+      <button class="btn ghost small" id="cookieExportBtn">导出 JSON</button>
+      <button class="btn danger small" id="cookieClearBtn">清空本站 Cookie</button>
+    </div>
+    <textarea id="cookieIO" class="console-body" spellcheck="false"
+      placeholder="导出/导入的 JSON 在这里；粘贴后点「导入」"></textarea>
+    <div class="row actions">
+      <button class="btn ghost small" id="cookieImportBtn">导入</button>
     </div>
   </div>
 </div>

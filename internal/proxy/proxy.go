@@ -31,6 +31,10 @@ const (
 	HeaderUID    = "X-Awp-Uid"
 	HeaderAPIKey = "X-Api-Key"
 	HeaderShare  = "X-Awp-Share"
+	// HeaderFp carries the browser fingerprint when the client can send headers
+	// (envelope mode, API calls); direct-mode requests have no headers, so their
+	// only binding is the fingerprinted hash itself.
+	HeaderFp     = "X-Awp-Fp"
 	ModeEnvelope = "envelope"
 
 	// headerFetchDest / headerFetchMode are the browser's own labels for what a
@@ -254,6 +258,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		p.fail(w, r, http.StatusNotFound, "session unknown or expired")
 		return
+	}
+	// Day-bucket rotation: a link stays usable for one grace day, then it is
+	// gone even if someone kept a copy of the URL.
+	if sess.Rotated(time.Now(), 1) {
+		p.fail(w, r, http.StatusGone, "link expired (day bucket rotated), open the site again")
+		return
+	}
+	// Soft fingerprint check, only when the client can actually tell us who it
+	// is; direct-mode requests cannot, and their hash already encodes the fp.
+	if fp := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderFp))); fp != "" {
+		if bound, _ := sess.Fingerprint(); bound != "" && bound != fp {
+			p.fail(w, r, http.StatusForbidden, "fingerprint mismatch (this link belongs to another browser profile)")
+			return
+		}
 	}
 	if uid := strings.TrimSpace(r.Header.Get(HeaderUID)); uid != "" && sess.UID != "" && uid != sess.UID {
 		p.fail(w, r, http.StatusForbidden, "uid mismatch")
